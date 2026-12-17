@@ -6,9 +6,27 @@ import {
   useRef,
   type ChangeEvent,
   type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import QRCode from "qrcode";
 import jsQR from "jsqr";
+import {
+  sanitizeFileName,
+  fileRisk,
+  formatBytes,
+  type FileRisk,
+} from "../lib/safety";
+import {
+  PROTOCOL_VERSION,
+  MAX_CHAT_CHARS,
+  MAX_FILES_PER_OFFER,
+  OFFER_TIMEOUT_MS,
+  parseControlMessage,
+  createReceiveGuard,
+  type ControlMessage,
+  type OfferFile,
+} from "../lib/protocol";
+import { computeVerificationCode } from "../lib/verify";
 
 type Screen = "start" | "sending" | "receiving" | "connected";
 
@@ -44,6 +62,42 @@ const POLL_INTERVAL_MS = 1200;
 // (>=15s of total silence from the peer) counts as a genuine disconnect.
 const HEARTBEAT_INTERVAL_MS = 5000;
 const HEARTBEAT_TIMEOUT_MS = 15000;
+// If the other device doesn't say "hello" (protocol v2) within this time after
+// the channel opens, it is probably running an older version of WebDrop.
+const HELLO_TIMEOUT_MS = 5000;
+const MAX_MESSAGES = 200;
+
+// "482913" -> "482 913" (display only; the QR code and the API use plain digits).
+const formatCode = (c: string): string =>
+  c.length === 6 ? `${c.slice(0, 3)} ${c.slice(3)}` : c;
+
+// Random id for one offer (24 hex characters).
+const makeOfferId = (): string => {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+};
+
+// Only keep ICE server entries that look like real {urls, username?, credential?}.
+const isIceServer = (v: unknown): v is RTCIceServer => {
+  if (typeof v !== "object" || v === null) return false;
+  const o = v as Record<string, unknown>;
+  const urlsOk =
+    typeof o.urls === "string" ||
+    (Array.isArray(o.urls) && o.urls.every((u) => typeof u === "string"));
+  const userOk = o.username === undefined || typeof o.username === "string";
+  const credOk = o.credential === undefined || typeof o.credential === "string";
+  return urlsOk && userOk && credOk;
+};
+
+// What the receiver sees in the "Accept this transfer?" popup.
+type IncomingOfferView = {
+  id: string;
+  files: { name: string; size: number; risk: FileRisk }[];
+  totalSize: number;
+  hasDanger: boolean;
+  hasWarn: boolean;
+};
 
 export function WebDropTool() {
   const [screen, setScreen] = useState<Screen>("start");
@@ -89,6 +143,27 @@ export function WebDropTool() {
   // and a "Start New Session" button. We never set this during our own
   // intentional mutual-consent close, because that flow already resets cleanly.
   const [unexpectedDisconnect, setUnexpectedDisconnect] = useState(false);
+  // Sender: true from the moment files are offered until the whole batch is
+  // finished, declined, cancelled or aborted. Disables new selections.
+  const [senderBusy, setSenderBusy] = useState(false);
+  // Sender: waiting for the other device to press Accept / Decline.
+  const [offerWaiting, setOfferWaiting] = useState(false);
+  // One short line about the last transfer event (declined, stopped, ...).
+  const [transferNotice, setTransferNotice] = useState("");
+  // Receiver: the offer currently shown in the Accept / Decline popup.
+  const [incomingOffer, setIncomingOffer] = useState<IncomingOfferView | null>(
+    null,
+  );
+  const [trustSender, setTrustSender] = useState(false);
+  // True when the other device didn't send a "hello" (probably an old version).
+  const [versionWarning, setVersionWarning] = useState(false);
+  // Connection verification: "pending" = a code is shown and waiting for the
+  // person to compare it; "confirmed" = they said the codes match;
+  // "unavailable" = this browser could not create a code.
+  const [verifyStatus, setVerifyStatus] = useState<
+    "none" | "pending" | "unavailable" | "confirmed"
+  >("none");
+  const [verifyCode, setVerifyCode] = useState("");
 
   const flowRef = useRef<"sending" | "receiving">("sending");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -136,6 +211,29 @@ export function WebDropTool() {
   // connection state-change handlers check this so they do NOT treat the
   // ensuing "disconnected/failed/closed" as the peer vanishing unexpectedly.
   const intentionalTeardownRef = useRef(false);
+  // This device's secret pairing token (kept in memory ONLY: never stored,
+  // never put in a URL, never logged). Sent as a header on every API call.
+  const tokenRef = useRef("");
+  const turnIceServersRef = useRef<RTCIceServer[]>([]);
+  const turnReadyRef = useRef<Promise<void>>(Promise.resolve());
+  // Guards against starting the WebRTC setup twice.
+  const peerSetupStartedRef = useRef(false);
+  // Mirrors dataChannelOpen for code that runs inside timers/intervals.
+  const channelOpenRef = useRef(false);
+  // Sender: the offer waiting for Accept/Decline, the id of the offer that is
+  // currently being sent, and a flag that stops an in-flight send loop.
+  const pendingOfferRef = useRef<{ id: string; files: File[] } | null>(null);
+  const offerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeOfferIdRef = useRef("");
+  const sendAbortRef = useRef(false);
+  // Receiver: the raw offer shown in the popup, and the guard that checks
+  // every byte of an ACCEPTED offer.
+  const incomingOfferRawRef = useRef<{ id: string; files: OfferFile[] } | null>(
+    null,
+  );
+  const receiveGuardRef = useRef(createReceiveGuard());
+  const helloTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const offerDialogRef = useRef<HTMLDivElement | null>(null);
   // Scanner (QR-code receiver) state
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -196,14 +294,80 @@ export function WebDropTool() {
     }
   };
 
-  const sendControl = (kind: string) => {
+  // Sends one JSON message to the other device. Returns false if the channel
+  // is not open (or the send failed). Best effort only.
+  const sendJson = (obj: object): boolean => {
     try {
-      if (dataChannelRef.current && dataChannelRef.current.readyState === "open") {
-        dataChannelRef.current.send(JSON.stringify({ kind }));
+      const channel = dataChannelRef.current;
+      if (channel && channel.readyState === "open") {
+        channel.send(JSON.stringify(obj));
+        return true;
       }
     } catch {
       // Non-fatal: control messages are best-effort over the data channel.
     }
+    return false;
+  };
+
+  const sendControl = (kind: string) => {
+    sendJson({ type: kind });
+  };
+
+  const clearOfferTimer = () => {
+    if (offerTimerRef.current !== null) {
+      clearTimeout(offerTimerRef.current);
+      offerTimerRef.current = null;
+    }
+  };
+
+  const clearHelloTimer = () => {
+    if (helloTimerRef.current !== null) {
+      clearTimeout(helloTimerRef.current);
+      helloTimerRef.current = null;
+    }
+  };
+
+  // Sender: abandon whatever is left of the current send queue.
+  const stopSendQueue = () => {
+    sendQueueRef.current = [];
+    sendingActiveRef.current = false;
+    sendBatchTotalRef.current = 0;
+    activeOfferIdRef.current = "";
+    setSenderBusy(false);
+    setSendQueueLabel("");
+    setSendingFileName("");
+    setSendProgress(0);
+    setSendSpeedText("");
+  };
+
+  // Forget every IN-PROGRESS transfer on both the sending and receiving side
+  // (offers, half-received files, the send queue). Completed downloads and
+  // chat history are NOT touched here.
+  const resetTransferState = () => {
+    clearOfferTimer();
+    pendingOfferRef.current = null;
+    activeOfferIdRef.current = "";
+    sendAbortRef.current = true; // stops any send loop that is still running
+    incomingOfferRawRef.current = null;
+    receiveGuardRef.current.reset();
+    setIncomingOffer(null);
+    setTrustSender(false);
+    setSenderBusy(false);
+    setOfferWaiting(false);
+    incomingMetaRef.current = null;
+    incomingChunksRef.current = [];
+    incomingBytesRef.current = 0;
+    receivedChunksRef.current = 0;
+    sendQueueRef.current = [];
+    sendingActiveRef.current = false;
+    sendBatchTotalRef.current = 0;
+    setSendProgress(0);
+    setReceiveProgress(0);
+    setSendSpeedText("");
+    setReceiveSpeedText("");
+    setLargeFileWarning(false);
+    setSendingFileName("");
+    setSendQueueLabel("");
   };
 
   /* Lightweight teardown used when the PEER closes first (channel.onclose)
@@ -216,6 +380,13 @@ export function WebDropTool() {
   const closeConnection = () => {
     stopPeerWait();
     stopHeartbeat();
+    clearHelloTimer();
+    setVersionWarning(false);
+    setVerifyStatus("none");
+    setVerifyCode("");
+    channelOpenRef.current = false;
+    peerSetupStartedRef.current = false;
+    tokenRef.current = "";
     setCloseRequestState("idle");
     if (pollRef.current !== null) {
       clearInterval(pollRef.current);
@@ -231,13 +402,9 @@ export function WebDropTool() {
     codeRef.current = "";
     setCode("");
     setQrDataUrl("");
-    // Drop only IN-PROGRESS transfer buffers — never completed downloads.
-    incomingMetaRef.current = null;
-    incomingChunksRef.current = [];
-    incomingBytesRef.current = 0;
-    receivedChunksRef.current = 0;
-    sendQueueRef.current = [];
-    sendingActiveRef.current = false;
+    // Drop only IN-PROGRESS transfers (offers, half-received files, the send
+    // queue) — never completed downloads.
+    resetTransferState();
     setStatusMessage(
       "Session closed for privacy. Your received files are still available below.",
     );
@@ -275,13 +442,40 @@ export function WebDropTool() {
   const myRole = (): "creator" | "joiner" =>
     flowRef.current === "sending" ? "creator" : "joiner";
 
+  // The secret pairing token travels ONLY in this header (never URL or body).
+  const authHeaders = (): Record<string, string> => ({
+    "x-webdrop-token": tokenRef.current,
+  });
+
+  // Asks our server for short-lived relay (TURN) servers. Only works with a
+  // valid pairing token. If anything goes wrong we simply use STUN only
+  // (direct connections still work on most networks).
+  const fetchTurnServers = async (): Promise<void> => {
+    try {
+      const res = await fetch("/api/turn", {
+        headers: { "x-webdrop-code": codeRef.current, ...authHeaders() },
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        turnIceServersRef.current = [];
+        return;
+      }
+      const json = (await res.json()) as { iceServers?: unknown };
+      turnIceServersRef.current = Array.isArray(json.iceServers)
+        ? json.iceServers.filter(isIceServer)
+        : [];
+    } catch {
+      turnIceServersRef.current = [];
+    }
+  };
+
   const sendSignal = async (data: SignalMessage | { type: string }) => {
     const code = codeRef.current;
     if (!code) return;
     try {
       await fetch("/api/signal", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ code, role: myRole(), data }),
       });
     } catch (err) {
@@ -290,30 +484,12 @@ export function WebDropTool() {
   };
 
   const setupPeerConnection = () => {
+    // STUN first (free, direct). The relay (TURN) servers come from our own
+    // server with short-lived credentials; nothing secret ships in this file.
     const pc = new RTCPeerConnection({
       iceServers: [
         { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun.relay.metered.ca:80" },
-        {
-          urls: "turn:global.relay.metered.ca:80",
-          username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-          credential: process.env.NEXT_PUBLIC_TURN_PASSWORD,
-        },
-        {
-          urls: "turn:global.relay.metered.ca:80?transport=tcp",
-          username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-          credential: process.env.NEXT_PUBLIC_TURN_PASSWORD,
-        },
-        {
-          urls: "turn:global.relay.metered.ca:443",
-          username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-          credential: process.env.NEXT_PUBLIC_TURN_PASSWORD,
-        },
-        {
-          urls: "turns:global.relay.metered.ca:443?transport=tcp",
-          username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-          credential: process.env.NEXT_PUBLIC_TURN_PASSWORD,
-        },
+        ...turnIceServersRef.current,
       ],
     });
     pc.onicecandidate = (event) => {
@@ -374,17 +550,309 @@ export function WebDropTool() {
     }, HEARTBEAT_INTERVAL_MS);
   };
 
+  // ---------------------------------------------------------------------------
+  // Everything the OTHER device sends is checked before we act on it.
+  // (The pure rules live in app/lib/protocol.ts and are unit-tested.)
+  // ---------------------------------------------------------------------------
+
+  // Throws away a half-received file and forgets the accepted offer.
+  const dropIncoming = () => {
+    receiveGuardRef.current.reset();
+    incomingMetaRef.current = null;
+    incomingChunksRef.current = [];
+    incomingBytesRef.current = 0;
+    receivedChunksRef.current = 0;
+    setReceiveProgress(0);
+    setReceiveSpeedText("");
+    setLargeFileWarning(false);
+  };
+
+  // Tells the sender to stop, discards what we have, and tells the user why.
+  const abortIncoming = (reason: string) => {
+    const id = receiveGuardRef.current.offerId() ?? "unknown";
+    sendJson({ type: "abort", id, reason });
+    dropIncoming();
+    setTransferNotice(
+      reason === "incomplete"
+        ? "Transfer failed: incomplete file."
+        : "Transfer stopped: the other device sent unexpected data.",
+    );
+  };
+
+  // Receiver: the other device wants to send files -> show Accept / Decline.
+  const onIncomingOffer = (id: string, files: OfferFile[]) => {
+    // Only one offer at a time.
+    if (incomingOfferRawRef.current || receiveGuardRef.current.hasOffer()) {
+      sendJson({ type: "offer-decline", id });
+      return;
+    }
+    incomingOfferRawRef.current = { id, files };
+    const view = files.map((f) => {
+      const safe = sanitizeFileName(f.name);
+      return { name: safe, size: f.size, risk: fileRisk(f.name, safe) };
+    });
+    setTrustSender(false);
+    setTransferNotice("");
+    setIncomingOffer({
+      id,
+      files: view,
+      totalSize: files.reduce((sum, f) => sum + f.size, 0),
+      hasDanger: view.some((v) => v.risk.level === "danger"),
+      hasWarn: view.some((v) => v.risk.level === "warn"),
+    });
+  };
+
+  // Sender: the other device pressed Accept -> start the queue.
+  const onOfferAccepted = (id: string) => {
+    const pending = pendingOfferRef.current;
+    if (!pending || pending.id !== id) {
+      // Accept for an offer we no longer have (we cancelled or timed out at
+      // the same moment): tell the other device so it doesn't wait forever.
+      sendJson({ type: "abort", id, reason: "no-pending-offer" });
+      return;
+    }
+    clearOfferTimer();
+    pendingOfferRef.current = null;
+    setOfferWaiting(false);
+    activeOfferIdRef.current = id;
+    sendAbortRef.current = false;
+    sendQueueRef.current = [...pending.files];
+    sendBatchTotalRef.current = pending.files.length;
+    sendingActiveRef.current = true;
+    pumpNext();
+  };
+
+  // Sender: the other device pressed Decline.
+  const onOfferDeclined = (id: string) => {
+    const pending = pendingOfferRef.current;
+    if (!pending || pending.id !== id) return;
+    clearOfferTimer();
+    pendingOfferRef.current = null;
+    setOfferWaiting(false);
+    setSenderBusy(false);
+    setTransferNotice("The other device declined.");
+  };
+
+  // Either side: the other device stopped an offer/transfer we were part of.
+  const onPeerAbort = (id: string) => {
+    if (activeOfferIdRef.current === id || pendingOfferRef.current?.id === id) {
+      clearOfferTimer();
+      pendingOfferRef.current = null;
+      setOfferWaiting(false);
+      sendAbortRef.current = true;
+      stopSendQueue();
+      setTransferNotice("The other device stopped the transfer.");
+      return;
+    }
+    if (receiveGuardRef.current.offerId() === id) {
+      dropIncoming();
+      setTransferNotice("The other device stopped the transfer.");
+    }
+  };
+
+  // Receiver: a file of the accepted offer is about to arrive.
+  const onFileMetaMessage = (
+    m: Extract<ControlMessage, { type: "file-meta" }>,
+  ) => {
+    const r = receiveGuardRef.current.onFileMeta(m);
+    if (!r.ok) {
+      abortIncoming(r.reason);
+      return;
+    }
+    incomingMetaRef.current = {
+      name: sanitizeFileName(m.name),
+      size: m.size,
+      mime: m.mime,
+    };
+    setLargeFileWarning(m.size > 2 * 1024 * 1024 * 1024);
+    incomingChunksRef.current = [];
+    incomingBytesRef.current = 0;
+    receivedChunksRef.current = 0;
+    receiveSpeedRef.current = { lastUpdate: 0, lastBytes: 0 };
+    setReceiveSpeedText("");
+    setReceiveProgress(0);
+  };
+
+  // Receiver: the current file is complete (and its size was verified).
+  const onFileEndMessage = (m: Extract<ControlMessage, { type: "file-end" }>) => {
+    const r = receiveGuardRef.current.onFileEnd(m);
+    const meta = incomingMetaRef.current;
+    if (!r.ok || !meta) {
+      abortIncoming(r.ok ? "unexpected-end" : r.reason);
+      return;
+    }
+    // A neutral type, so the other device can't make the browser treat the
+    // download as a web page or script.
+    const blob = new Blob(incomingChunksRef.current, {
+      type: "application/octet-stream",
+    });
+    // Release the raw chunks right away so memory isn't held twice.
+    incomingChunksRef.current = [];
+    incomingBytesRef.current = 0;
+    receivedChunksRef.current = 0;
+    incomingMetaRef.current = null;
+    const url = URL.createObjectURL(blob);
+    receivedUrlsRef.current.push(url);
+    // Each completed file gets its own download entry that removes itself
+    // 60s after ITS completion.
+    const recvId = makeTransferId();
+    const clearAt = Date.now() + ITEM_CLEAR_SECONDS * 1000;
+    setReceivedFiles((prev) => [
+      ...prev,
+      { id: recvId, name: meta.name, url, clearAt },
+    ]);
+    scheduleClear(recvId, ITEM_CLEAR_SECONDS * 1000, () => {
+      setReceivedFiles((prev) => {
+        const target = prev.find((f) => f.id === recvId);
+        if (target) URL.revokeObjectURL(target.url);
+        return prev.filter((f) => f.id !== recvId);
+      });
+    });
+    setReceiveProgress(100);
+    setReceiveSpeedText("");
+    setLargeFileWarning(false);
+  };
+
+  // Receiver: one binary chunk of the current file.
+  const handleBinaryChunk = (chunk: ArrayBuffer) => {
+    const r = receiveGuardRef.current.onChunk(chunk.byteLength);
+    const meta = incomingMetaRef.current;
+    if (!r.ok || !meta) {
+      abortIncoming(r.ok ? "unexpected-data" : r.reason);
+      return;
+    }
+    incomingChunksRef.current.push(chunk);
+    incomingBytesRef.current += chunk.byteLength;
+    receivedChunksRef.current++;
+    const now = Date.now();
+    if (now - receiveSpeedRef.current.lastUpdate >= 1000) {
+      const dtSec = (now - receiveSpeedRef.current.lastUpdate) / 1000;
+      const speed =
+        (incomingBytesRef.current - receiveSpeedRef.current.lastBytes) / dtSec;
+      receiveSpeedRef.current.lastBytes = incomingBytesRef.current;
+      receiveSpeedRef.current.lastUpdate = now;
+      setReceiveSpeedText(
+        formatSpeedEta(speed, meta.size - incomingBytesRef.current),
+      );
+    }
+    if (receivedChunksRef.current % 10 === 0 && meta.size > 0) {
+      setReceiveProgress(
+        Math.min(100, Math.floor((incomingBytesRef.current / meta.size) * 100)),
+      );
+    }
+  };
+
+  // The codes did not match (reported by this person or by the other device):
+  // close everything and explain why. Best effort tells the other device too.
+  const handleVerificationMismatch = (weReportedIt: boolean) => {
+    if (weReportedIt) sendJson({ type: "verify-failed" });
+    const message = weReportedIt
+      ? "Connection closed: you reported that the verification codes did not match. If you did not mistype anything, someone may be interfering. Start a new session."
+      : "The other device reported that the verification codes did not match, so the connection was closed for safety. Start a new session.";
+    const finish = () => {
+      handleReset();
+      setErrorMessage(message);
+    };
+    // Give the notice a moment to leave before the channel is closed.
+    if (weReportedIt) setTimeout(finish, 250);
+    else finish();
+  };
+
+  const handleControlMessage = (msg: ControlMessage) => {
+    switch (msg.type) {
+      case "ping":
+        // Pure heartbeat; the timestamp was already refreshed in onmessage.
+        return;
+      case "hello":
+        clearHelloTimer();
+        setVersionWarning(msg.v < PROTOCOL_VERSION);
+        return;
+      case "chat":
+        setMessages((prev) => [...prev, "Peer: " + msg.text].slice(-MAX_MESSAGES));
+        return;
+      case "close-request":
+        setCloseRequestState("incoming");
+        return;
+      case "close-accept":
+        stopPeerWait();
+        setCloseRequestState("idle");
+        handleReset();
+        return;
+      case "close-decline":
+        stopPeerWait();
+        setCloseRequestState("declined");
+        return;
+      case "verify-failed":
+        handleVerificationMismatch(false);
+        return;
+      case "offer":
+        onIncomingOffer(msg.id, msg.files);
+        return;
+      case "offer-cancel":
+        if (incomingOfferRawRef.current?.id === msg.id) {
+          incomingOfferRawRef.current = null;
+          setIncomingOffer(null);
+          setTrustSender(false);
+          setTransferNotice("The other device cancelled the transfer.");
+        }
+        return;
+      case "offer-accept":
+        onOfferAccepted(msg.id);
+        return;
+      case "offer-decline":
+        onOfferDeclined(msg.id);
+        return;
+      case "abort":
+        onPeerAbort(msg.id);
+        return;
+      case "file-meta":
+        onFileMetaMessage(msg);
+        return;
+      case "file-end":
+        onFileEndMessage(msg);
+        return;
+    }
+  };
+
   const setupDataChannel = (channel: RTCDataChannel) => {
     dataChannelRef.current = channel;
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       setDataChannelOpen(true);
+      channelOpenRef.current = true;
       // Liveness heartbeat starts now that the channel is live. Stamp the
       // initial "last seen peer message" time so the 15s window starts at
       // the moment the channel opened.
       lastPeerMessageAtRef.current = Date.now();
       startHeartbeat();
       setStatusMessage("P2P connection established!");
+      // Verification code: built from both devices' connection identities.
+      // Both screens show the same code unless someone is in the middle.
+      setVerifyStatus("none");
+      setVerifyCode("");
+      const peer = peerConnectionRef.current;
+      computeVerificationCode(
+        peer?.localDescription?.sdp ?? "",
+        peer?.remoteDescription?.sdp ?? "",
+      )
+        .then((code) => {
+          if (!channelOpenRef.current) return; // the session already ended
+          if (code) {
+            setVerifyCode(code);
+            setVerifyStatus("pending");
+          } else {
+            setVerifyStatus("unavailable");
+          }
+        })
+        .catch(() => setVerifyStatus("unavailable"));
+      // Version handshake: tell the other device which protocol we speak and
+      // warn the user if they don't answer (probably an older WebDrop).
+      sendJson({ type: "hello", v: PROTOCOL_VERSION });
+      clearHelloTimer();
+      helloTimerRef.current = setTimeout(() => {
+        helloTimerRef.current = null;
+        setVersionWarning(true);
+      }, HELLO_TIMEOUT_MS);
       // The direct peer-to-peer channel is now live, so there is no reason to
       // keep asking the server for signaling messages anymore. Shut the poller
       // down to cut the load on /api/signal for the whole lifetime of a session.
@@ -415,131 +883,24 @@ export function WebDropTool() {
       }
     };
     channel.onmessage = (event) => {
-      // ANY incoming message from the peer (ping, chat, file chunk, close
-      // control) refreshes the liveness timestamp used by the heartbeat
-      // timeout check.
+      // ANY incoming message from the peer (ping, chat, file chunk, control)
+      // refreshes the liveness timestamp used by the heartbeat timeout check.
       lastPeerMessageAtRef.current = Date.now();
       if (typeof event.data === "string") {
-        const text = event.data as string;
-        if (text.startsWith("{")) {
-          try {
-            const parsed = JSON.parse(text);
-            if (parsed.type === "ping") {
-              // Pure heartbeat liveness signal — never shown as a chat
-              // message; its only effect was stamping the timestamp above.
-              return;
-            }
-            if (parsed.type === "file-meta") {
-              // Defensive cap: a peer could declare an extremely long filename
-              // to break the layout. Truncate to 255 chars for display/save
-              // purposes, but still accept the transfer itself.
-              const rawName =
-                typeof parsed.name === "string" && parsed.name.length > 0
-                  ? parsed.name
-                  : "download";
-              incomingMetaRef.current = {
-                name:
-                  rawName.length > 255 ? rawName.slice(0, 255) : rawName,
-                size: parsed.size as number,
-                mime: parsed.mime as string,
-              };
-              setLargeFileWarning(
-                (parsed.size as number) > 2 * 1024 * 1024 * 1024,
-              );
-              incomingChunksRef.current = [];
-              incomingBytesRef.current = 0;
-              receivedChunksRef.current = 0;
-              receiveSpeedRef.current = { lastUpdate: 0, lastBytes: 0 };
-              setReceiveSpeedText("");
-              // Bulk sends deliver files one after another: a new file-meta
-              // starts the next transfer but must NOT wipe the download
-              // entries of files already received in this session.
-              setReceiveProgress(0);
-              return;
-            }
-            if (parsed.type === "file-end") {
-              const meta = incomingMetaRef.current;
-              if (meta && incomingChunksRef.current.length > 0) {
-                const blob = new Blob(incomingChunksRef.current, {
-                  type: meta.mime,
-                });
-                const url = URL.createObjectURL(blob);
-                receivedUrlsRef.current.push(url);
-                // Append: each completed file gets its own download entry,
-                // so a 5-file bulk send ends with 5 separate links. Each
-                // entry removes itself 60s after ITS completion.
-                const recvId = makeTransferId();
-                const clearAt = Date.now() + ITEM_CLEAR_SECONDS * 1000;
-                setReceivedFiles((prev) => [
-                  ...prev,
-                  { id: recvId, name: meta.name, url, clearAt },
-                ]);
-                scheduleClear(recvId, ITEM_CLEAR_SECONDS * 1000, () => {
-                  setReceivedFiles((prev) => {
-                    const target = prev.find((f) => f.id === recvId);
-                    if (target) URL.revokeObjectURL(target.url);
-                    return prev.filter((f) => f.id !== recvId);
-                  });
-                });
-                setReceiveProgress(100);
-              }
-              setReceiveSpeedText("");
-              setLargeFileWarning(false);
-              return;
-            }
-            if (parsed.kind === "close-request") {
-              setCloseRequestState("incoming");
-              return;
-            }
-            if (parsed.kind === "close-accept") {
-              stopPeerWait();
-              setCloseRequestState("idle");
-              handleReset();
-              return;
-            }
-            if (parsed.kind === "close-decline") {
-              stopPeerWait();
-              setCloseRequestState("declined");
-              return;
-            }
-          } catch {
-            // Not valid JSON, fall through
-          }
-        }
-        setMessages((prev) => [...prev, "Peer: " + text]);
-      } else {
-        const chunk = event.data as ArrayBuffer;
-        if (incomingMetaRef.current) {
-          incomingChunksRef.current.push(chunk);
-          incomingBytesRef.current += chunk.byteLength;
-          receivedChunksRef.current++;
-          const now = Date.now();
-          if (now - receiveSpeedRef.current.lastUpdate >= 1000) {
-            const dtSec = (now - receiveSpeedRef.current.lastUpdate) / 1000;
-            const speed =
-              (incomingBytesRef.current - receiveSpeedRef.current.lastBytes) /
-              dtSec;
-            receiveSpeedRef.current.lastBytes = incomingBytesRef.current;
-            receiveSpeedRef.current.lastUpdate = now;
-            const remaining =
-              incomingMetaRef.current.size - incomingBytesRef.current;
-            setReceiveSpeedText(formatSpeedEta(speed, remaining));
-          }
-          if (receivedChunksRef.current % 10 === 0) {
-            const total = incomingMetaRef.current.size;
-            setReceiveProgress(
-              Math.min(
-                100,
-                Math.floor((incomingBytesRef.current / total) * 100),
-              ),
-            );
-          }
-        }
+        // Text must be a well-formed WebDrop message; anything else is ignored.
+        const msg = parseControlMessage(event.data);
+        if (msg) handleControlMessage(msg);
+        return;
+      }
+      if (event.data instanceof ArrayBuffer) {
+        handleBinaryChunk(event.data);
       }
     };
   };
 
   const startOffer = async () => {
+    // Make sure the relay servers (if any) have been fetched first.
+    await turnReadyRef.current;
     const pc = setupPeerConnection();
     const channel = pc.createDataChannel("file-transfer");
     setupDataChannel(channel);
@@ -548,7 +909,8 @@ export function WebDropTool() {
     sendSignal({ type: "offer", sdp: pc.localDescription! });
   };
 
-  const startAnswer = () => {
+  const startAnswer = async () => {
+    await turnReadyRef.current;
     const pc = setupPeerConnection();
     pc.ondatachannel = (event) => {
       setupDataChannel(event.channel);
@@ -579,7 +941,8 @@ export function WebDropTool() {
   };
 
   const onPeerJoined = () => {
-    if (peerConnectionRef.current) return;
+    if (peerSetupStartedRef.current) return;
+    peerSetupStartedRef.current = true;
     setScreen("connected");
     setStatusMessage(
       flowRef.current === "receiving"
@@ -587,9 +950,9 @@ export function WebDropTool() {
         : "Connected! (peer joined)",
     );
     if (flowRef.current === "sending") {
-      startOffer();
+      void startOffer();
     } else {
-      startAnswer();
+      void startAnswer();
     }
   };
 
@@ -599,7 +962,16 @@ export function WebDropTool() {
     try {
       const res = await fetch(
         `/api/signal?code=${encodeURIComponent(code)}&role=${myRole()}`,
+        { headers: authHeaders(), cache: "no-store" },
       );
+      if (res.status === 401) {
+        // Our pairing session no longer exists on the server (it expired).
+        stopPolling();
+        if (!channelOpenRef.current) {
+          setStatusMessage("This session expired. Please start again.");
+        }
+        return;
+      }
       if (!res.ok) return;
       const json = (await res.json()) as { messages?: unknown[] };
       for (const raw of json.messages ?? []) {
@@ -628,6 +1000,9 @@ export function WebDropTool() {
       stopPolling();
       clearAllPendingClears();
       stopPeerWait();
+      clearOfferTimer();
+      clearHelloTimer();
+      sendAbortRef.current = true;
       if (sendSummaryTimerRef.current !== null) {
         clearTimeout(sendSummaryTimerRef.current);
         sendSummaryTimerRef.current = null;
@@ -673,11 +1048,16 @@ export function WebDropTool() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [dataChannelOpen]);
 
+  // Move keyboard focus into the Accept/Decline popup when it appears.
+  useEffect(() => {
+    if (incomingOffer) offerDialogRef.current?.focus();
+  }, [incomingOffer]);
+
   // ---------------------------------------------------------------------------
   // QR code scanner (receiver side)
   // ---------------------------------------------------------------------------
   // The "Scan QR Code" button opens a custom camera-based scanner that decodes
-  // the same 4-digit code the sender's QR encodes. On a successful scan we feed
+  // the same 6-digit code the sender's QR encodes. On a successful scan we feed
   // the code straight into handleConnect — no extra button press needed.
   // All scanner code lives inside the scannerOpen branch; it is a self-
   // contained feature that never touches the existing bulk-file/chat/close flow.
@@ -711,7 +1091,7 @@ export function WebDropTool() {
     const code = jsQR(imageData.data, imageData.width, imageData.height, {
       inversionAttempts: "attemptBoth",
     });
-    if (code && /^\d{4}$/.test(code.data.trim())) {
+    if (code && /^\d{6}$/.test(code.data.trim())) {
       scanScannedRef.current = true;
       // Stop the camera + loop immediately on detection.
       if (scanStreamRef.current) {
@@ -827,16 +1207,33 @@ export function WebDropTool() {
     }
   };
 
-  // Sender entry point: create a room, show the 4-digit code + QR.
+  // Sender entry point: create a room, show the 6-digit code + QR.
   const handleSend = async () => {
     flowRef.current = "sending";
     setIsSender(true);
+    setErrorMessage("");
     try {
       const res = await fetch("/api/create-room", { method: "POST" });
+      if (res.status === 429) {
+        setIsSender(false);
+        setErrorMessage("Too many attempts. Please wait a minute and try again.");
+        return;
+      }
       if (!res.ok)
         throw new Error(`create-room failed with status ${res.status}`);
-      const json = (await res.json()) as { code: string };
+      const json = (await res.json()) as { code?: unknown; token?: unknown };
+      if (
+        typeof json.code !== "string" ||
+        !/^\d{6}$/.test(json.code) ||
+        typeof json.token !== "string"
+      ) {
+        throw new Error("Unexpected create-room response");
+      }
       codeRef.current = json.code;
+      tokenRef.current = json.token;
+      // Fetch the relay servers in the background; the connection waits for
+      // this before it is built (see startOffer).
+      turnReadyRef.current = fetchTurnServers();
       setCode(json.code);
       setScreen("sending");
       const dataUrl = await QRCode.toDataURL(json.code);
@@ -845,14 +1242,20 @@ export function WebDropTool() {
       startPolling();
     } catch (err) {
       console.error("Error creating a room", err);
+      setIsSender(false);
+      setErrorMessage("Could not create a code. Please try again in a moment.");
     }
   };
 
-  // Receiver entry point: join the room for the typed or scanned 4-digit code.
+  // Receiver entry point: join the room for the typed or scanned 6-digit code.
   const handleConnect = async (scannedCode?: string) => {
-    const codeToUse = (scannedCode !== undefined ? scannedCode : inputCode).trim();
-    if (codeToUse.length === 0) {
-      setErrorMessage("Please enter the 4-digit code.");
+    const codeToUse = (scannedCode !== undefined ? scannedCode : inputCode).replace(
+      /\s+/g,
+      "",
+    );
+    // Check the format here so a typo never costs one of the 10 tries/minute.
+    if (!/^\d{6}$/.test(codeToUse)) {
+      setErrorMessage("Please enter the 6-digit code.");
       return;
     }
     flowRef.current = "receiving";
@@ -864,11 +1267,28 @@ export function WebDropTool() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: codeToUse }),
       });
+      if (res.status === 409) {
+        setErrorMessage("That code is already in use. Ask the sender for a new code.");
+        return;
+      }
+      if (res.status === 429) {
+        setErrorMessage("Too many attempts. Please wait a minute and try again.");
+        return;
+      }
       if (!res.ok) {
         setErrorMessage("Code not found, please check and try again.");
         return;
       }
+      const json = (await res.json()) as { token?: unknown };
+      if (typeof json.token !== "string") {
+        throw new Error("Unexpected join-room response");
+      }
+      tokenRef.current = json.token;
       setErrorMessage("");
+      // The receiver builds its connection immediately, so the relay servers
+      // must be ready before we continue.
+      turnReadyRef.current = fetchTurnServers();
+      await turnReadyRef.current;
       startPolling();
       onPeerJoined();
     } catch (err) {
@@ -878,12 +1298,12 @@ export function WebDropTool() {
   };
 
   const handleSendMessage = () => {
-    if (dataChannelRef.current?.readyState === "open" && messageInput.trim()) {
-      const text = messageInput.trim();
-      dataChannelRef.current.send(text);
+    const text = messageInput.trim().slice(0, MAX_CHAT_CHARS);
+    if (!text) return;
+    if (sendJson({ type: "chat", text })) {
       // Show our own sent message locally, labeled "You:" so both sides of
       // the two-way chat can see what they typed (not just what they received).
-      setMessages((prev) => [...prev, "You: " + text]);
+      setMessages((prev) => [...prev, "You: " + text].slice(-MAX_MESSAGES));
       setMessageInput("");
     }
   };
@@ -900,31 +1320,46 @@ export function WebDropTool() {
         return;
       }
       channel.bufferedAmountLowThreshold = BUFFER_LOW;
-      channel.addEventListener(
-        "bufferedamountlow",
-        () => resolve(),
-        { once: true },
-      );
+      const done = () => {
+        channel.removeEventListener("bufferedamountlow", done);
+        channel.removeEventListener("close", done);
+        resolve();
+      };
+      channel.addEventListener("bufferedamountlow", done);
+      // Never wait forever if the channel dies while we are waiting.
+      channel.addEventListener("close", done);
     });
 
-  const sendSingleFile = async (file: File) => {
+  const sendSingleFile = async (file: File, fileIndex: number) => {
     const channel = dataChannelRef.current;
-    if (!channel || channel.readyState !== "open") {
-      // Channel died mid-queue: abandon what's left rather than sending
-      // chunks of a later file into a dead stream.
-      sendQueueRef.current = [];
-      sendingActiveRef.current = false;
+    const offerId = activeOfferIdRef.current;
+    if (
+      !channel ||
+      channel.readyState !== "open" ||
+      sendAbortRef.current ||
+      !offerId
+    ) {
+      // Channel died or the transfer was stopped: abandon the rest.
+      stopSendQueue();
       return;
     }
-    channel.send(
-      JSON.stringify({
-        type: "file-meta",
-        name: file.name,
-        size: file.size,
-        mime: file.type || "application/octet-stream",
-      }),
-    );
-    setSendingFileName(file.name);
+    const displayName = sanitizeFileName(file.name);
+    try {
+      channel.send(
+        JSON.stringify({
+          type: "file-meta",
+          id: offerId,
+          fileIndex,
+          name: file.name,
+          size: file.size,
+          mime: file.type || "application/octet-stream",
+        }),
+      );
+    } catch {
+      stopSendQueue();
+      return;
+    }
+    setSendingFileName(displayName);
     setSendProgress(0);
     sendSpeedRef.current = { lastUpdate: 0, lastBytes: 0 };
     setSendSpeedText("");
@@ -932,8 +1367,19 @@ export function WebDropTool() {
     let chunksSent = 0;
 
     const sendNextChunk = async () => {
+      if (sendAbortRef.current || channel.readyState !== "open") {
+        stopSendQueue();
+        return;
+      }
       if (offset >= file.size) {
-        channel.send(JSON.stringify({ type: "file-end" }));
+        try {
+          channel.send(
+            JSON.stringify({ type: "file-end", id: offerId, fileIndex }),
+          );
+        } catch {
+          stopSendQueue();
+          return;
+        }
         setSendProgress(100);
         setSendSpeedText("");
         // This file is done — register its own 60s sender-side entry first,
@@ -943,7 +1389,7 @@ export function WebDropTool() {
         const sentClearAt = Date.now() + ITEM_CLEAR_SECONDS * 1000;
         setCompletedSendItems((prev) => [
           ...prev,
-          { id: sentId, name: file.name, clearAt: sentClearAt },
+          { id: sentId, name: displayName, clearAt: sentClearAt },
         ]);
         scheduleClear(sentId, ITEM_CLEAR_SECONDS * 1000, () => {
           setCompletedSendItems((prev) => prev.filter((f) => f.id !== sentId));
@@ -952,10 +1398,23 @@ export function WebDropTool() {
         return;
       }
       await waitForDrain();
+      if (sendAbortRef.current || channel.readyState !== "open") {
+        stopSendQueue();
+        return;
+      }
       const slice = file.slice(offset, offset + CHUNK_SIZE);
       const reader = new FileReader();
       reader.onload = () => {
-        channel.send(reader.result as ArrayBuffer);
+        if (sendAbortRef.current || channel.readyState !== "open") {
+          stopSendQueue();
+          return;
+        }
+        try {
+          channel.send(reader.result as ArrayBuffer);
+        } catch {
+          stopSendQueue();
+          return;
+        }
         offset += slice.size;
         chunksSent++;
         const now = Date.now();
@@ -971,11 +1430,16 @@ export function WebDropTool() {
             Math.min(100, Math.floor((offset / file.size) * 100)),
           );
         }
-        sendNextChunk();
+        void sendNextChunk();
+      };
+      reader.onerror = () => {
+        sendJson({ type: "abort", id: offerId, reason: "read-error" });
+        stopSendQueue();
+        setTransferNotice("Could not read the file. The transfer was stopped.");
       };
       reader.readAsArrayBuffer(slice);
     };
-    sendNextChunk();
+    void sendNextChunk();
   };
 
   /* End of a batch: clear the queue label and show "N files sent" for 60s
@@ -983,6 +1447,8 @@ export function WebDropTool() {
      removals, so no session countdown starts here. */
   const finishBatch = () => {
     sendingActiveRef.current = false;
+    activeOfferIdRef.current = "";
+    setSenderBusy(false);
     const total = sendBatchTotalRef.current;
     sendBatchTotalRef.current = 0;
     setSendQueueLabel("");
@@ -1002,7 +1468,7 @@ export function WebDropTool() {
 
   /* Queue pump: pops the next pending file and sends it. The chunking,
      backpressure, and progress logic inside sendSingleFile is unchanged —
-     this just chains files sequentially. */
+     this just chains the files of ONE accepted offer sequentially. */
   const pumpNext = () => {
     const next = sendQueueRef.current.shift();
     if (!next) {
@@ -1010,29 +1476,123 @@ export function WebDropTool() {
       return;
     }
     const total = sendBatchTotalRef.current;
-    const idx = total - sendQueueRef.current.length;
+    const idx = total - sendQueueRef.current.length; // 1-based position
     setSendQueueLabel(total > 1 ? `${idx} of ${total}` : "");
-    void sendSingleFile(next);
+    void sendSingleFile(next, idx - 1);
   };
 
   /* Entry point for every selection path (file inputs + drag & drop).
-     Accepts the FULL FileList: all chosen/dropped files are appended to
-     the queue and sent one at a time, in order. Files picked while an
-     earlier send is still running simply join the end of the queue. */
+     The files are NOT sent yet: we send an OFFER first and only start
+     sending after the other device presses Accept. */
   const handleFileSend = (files: FileList | File[] | null) => {
-    const valid = files ? Array.from(files) : [];
+    let valid = files ? Array.from(files) : [];
     if (valid.length === 0) return;
     const channel = dataChannelRef.current;
     if (!channel || channel.readyState !== "open") return;
-    // A new batch must not disturb the independent 60s removals of
-    // already-completed items; only clear the batch summary line so the
-    // new batch starts from a clean label.
+    if (pendingOfferRef.current || sendingActiveRef.current) {
+      setTransferNotice("Please wait for the current transfer to finish.");
+      return;
+    }
+    if (valid.length > MAX_FILES_PER_OFFER) {
+      valid = valid.slice(0, MAX_FILES_PER_OFFER);
+      setTransferNotice(
+        `You can send up to ${MAX_FILES_PER_OFFER} files at a time. The first ${MAX_FILES_PER_OFFER} were selected.`,
+      );
+    } else {
+      setTransferNotice("");
+    }
+    const id = makeOfferId();
+    pendingOfferRef.current = { id, files: valid };
+    setSenderBusy(true);
+    setOfferWaiting(true);
     setSendSummary("");
-    sendQueueRef.current = sendQueueRef.current.concat(valid);
-    sendBatchTotalRef.current += valid.length;
-    if (sendingActiveRef.current) return; // already pumping — queued for later
-    sendingActiveRef.current = true;
-    pumpNext();
+    const sent = sendJson({
+      type: "offer",
+      id,
+      files: valid.map((f) => ({
+        name: f.name,
+        size: f.size,
+        mime: f.type || "application/octet-stream",
+      })),
+    });
+    if (!sent) {
+      pendingOfferRef.current = null;
+      setOfferWaiting(false);
+      setSenderBusy(false);
+      return;
+    }
+    clearOfferTimer();
+    offerTimerRef.current = setTimeout(() => {
+      offerTimerRef.current = null;
+      if (pendingOfferRef.current?.id === id) {
+        sendJson({ type: "offer-cancel", id });
+        pendingOfferRef.current = null;
+        setOfferWaiting(false);
+        setSenderBusy(false);
+        setTransferNotice("No response. Try again.");
+      }
+    }, OFFER_TIMEOUT_MS);
+  };
+
+  // Sender: take back an offer that has not been answered yet.
+  const cancelOutgoingOffer = () => {
+    const pending = pendingOfferRef.current;
+    if (!pending) return;
+    sendJson({ type: "offer-cancel", id: pending.id });
+    clearOfferTimer();
+    pendingOfferRef.current = null;
+    setOfferWaiting(false);
+    setSenderBusy(false);
+  };
+
+  // Receiver: the Accept / Decline buttons of the popup.
+  const acceptIncomingOffer = () => {
+    const raw = incomingOfferRawRef.current;
+    if (!raw) return;
+    if (incomingOffer?.hasDanger && !trustSender) return;
+    receiveGuardRef.current.accept(raw.id, raw.files);
+    incomingOfferRawRef.current = null;
+    setIncomingOffer(null);
+    setTrustSender(false);
+    setTransferNotice("");
+    sendJson({ type: "offer-accept", id: raw.id });
+  };
+
+  const declineIncomingOffer = () => {
+    const raw = incomingOfferRawRef.current;
+    if (!raw) return;
+    sendJson({ type: "offer-decline", id: raw.id });
+    incomingOfferRawRef.current = null;
+    setIncomingOffer(null);
+    setTrustSender(false);
+  };
+
+  // Keeps keyboard focus inside the popup; Escape = Decline.
+  const handleOfferKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      declineIncomingOffer();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const root = offerDialogRef.current;
+    if (!root) return;
+    const items = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), input:not([disabled])",
+      ),
+    );
+    if (items.length === 0) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === root)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -1049,6 +1609,18 @@ export function WebDropTool() {
   const handleReset = () => {
     stopPolling();
     stopPeerWait();
+    // Forget every in-progress transfer, offer and pairing secret.
+    resetTransferState();
+    clearHelloTimer();
+    setVersionWarning(false);
+    setVerifyStatus("none");
+    setVerifyCode("");
+    setTransferNotice("");
+    channelOpenRef.current = false;
+    peerSetupStartedRef.current = false;
+    tokenRef.current = "";
+    turnIceServersRef.current = [];
+    turnReadyRef.current = Promise.resolve();
     stopScanner();
     // Stop the heartbeat so no ping/timeout keeps running after the session
     // legitimately ends (manual start-over, mutual-consent close, Return Now,
@@ -1123,36 +1695,39 @@ export function WebDropTool() {
         <div className="flex flex-col gap-4">
           <button onClick={handleSend} className="w-full rounded-lg bg-[#5B8DEF] py-3 text-lg font-semibold text-white transition-colors hover:bg-[#4A7DE0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Send</button>
           <button onClick={() => setScreen("receiving")} className="w-full rounded-lg border border-[#232B45] bg-transparent py-3 text-lg font-semibold text-[#E8ECF5] transition-colors hover:bg-[#1A2040] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Receive</button>
+          {errorMessage && (<p className="text-center text-sm text-red-400" role="alert">{errorMessage}</p>)}
         </div>
       )}
       {screen === "sending" && (
         <div className="flex flex-col items-center gap-4 text-center">
           <p className="text-sm text-[#8B93A7]">Share this code with the other device:</p>
-          <div className={`text-6xl font-bold tracking-widest text-[#E8ECF5] ${dataChannelOpen ? "" : "pulse-glow rounded-xl"}`} style={{ fontFamily: "var(--font-space-grotesk)", padding: "0.25rem 0.5rem" }}>{code}</div>
+          <div className={`text-6xl font-bold tracking-widest text-[#E8ECF5] ${dataChannelOpen ? "" : "pulse-glow rounded-xl"}`} style={{ fontFamily: "var(--font-space-grotesk)", padding: "0.25rem 0.5rem" }}>{formatCode(code)}</div>
           {qrDataUrl && (
             <div className={`rounded-xl border border-[#232B45] bg-[#0A0E1A] p-4 ${dataChannelOpen ? "" : "pulse-glow"}`}>
               <img src={qrDataUrl} alt="QR code" className="h-48 w-48 rounded-lg" />
             </div>
           )}
           <p className={`mt-2 text-base font-medium ${dataChannelOpen ? "text-[#34D399]" : "text-[#8B93A7]"}`}>{statusMessage}</p>
+          <button onClick={handleReset} className="w-full rounded-lg border border-[#232B45] bg-transparent py-2.5 text-sm font-semibold text-[#8B93A7] transition-colors hover:bg-[#1A2040] hover:text-[#E8ECF5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF]">Cancel</button>
         </div>
       )}
       {screen === "receiving" && (
         <div className="flex flex-col gap-4">
-          <p className="text-sm text-[#8B93A7]">Enter the 4-digit code shown on the sender&apos;s device:</p>
+          <p className="text-sm text-[#8B93A7]">Enter the 6-digit code shown on the sender&apos;s device:</p>
           <div className="flex gap-2">
-            <input type="text" inputMode="numeric" maxLength={4} value={inputCode} onChange={(e) => setInputCode(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void handleConnect(); }} placeholder="3841" className="w-full flex-1 rounded-lg border border-[#232B45] bg-[#0A0E1A] px-4 py-3 text-center font-[family-name:var(--font-space-grotesk)] text-2xl font-semibold tracking-widest text-[#E8ECF5] outline-none placeholder:text-[#8B93A7]/50 focus:ring-2 focus:ring-[#5B8DEF]" />
+            <input type="text" inputMode="numeric" maxLength={6} autoComplete="off" value={inputCode} onChange={(e) => setInputCode(e.target.value.replace(/\D/g, "").slice(0, 6))} onKeyDown={(e) => { if (e.key === "Enter") void handleConnect(); }} placeholder="482913" className="w-full flex-1 rounded-lg border border-[#232B45] bg-[#0A0E1A] px-4 py-3 text-center font-[family-name:var(--font-space-grotesk)] text-2xl font-semibold tracking-widest text-[#E8ECF5] outline-none placeholder:text-[#8B93A7]/50 focus:ring-2 focus:ring-[#5B8DEF]" />
             <button onClick={() => void handleConnect()} className="rounded-lg bg-[#5B8DEF] px-6 py-3 font-semibold text-white transition-colors hover:bg-[#4A7DE0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Connect</button>
           </div>
           <button onClick={() => void startScanner()} className="w-full rounded-lg border border-[#232B45] bg-transparent py-3 font-semibold text-[#E8ECF5] transition-colors hover:bg-[#1A2040] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Scan QR Code</button>
           {scanError && (<p className="text-center text-sm text-red-400">{scanError}</p>)}
-          {errorMessage && (<p className="text-center text-sm text-red-400">{errorMessage}</p>)}
+          {errorMessage && (<p className="text-center text-sm text-red-400" role="alert">{errorMessage}</p>)}
+          <button onClick={handleReset} className="w-full rounded-lg border border-transparent bg-transparent py-2 text-sm font-semibold text-[#8B93A7] transition-colors hover:text-[#E8ECF5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF]">Back</button>
         </div>
       )}
       {scannerOpen && (
         /* QR scanner: a live camera preview with an overlay frame. The decode
             loop in scanFrame runs against the video via an offscreen canvas
-            (jsQR) and auto-connects on a valid 4-digit code. */
+            (jsQR) and auto-connects on a valid 6-digit code. */
         <div className="flex flex-col items-center gap-4">
           <p className="text-sm text-[#8B93A7]">Point the camera at the sender&apos;s QR code:</p>
           <div className="relative h-64 w-64 overflow-hidden rounded-xl border border-[#232B45] bg-black">
@@ -1183,6 +1758,41 @@ export function WebDropTool() {
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12.5l5 5L20 7" stroke="#34D399" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
           </div>
           <p className="text-lg font-semibold text-[#E8ECF5]">{statusMessage}</p>
+          {versionWarning && (
+            <p className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300" role="status">
+              The other device may be running an older version of WebDrop. Ask them to refresh the page (or reopen the app).
+            </p>
+          )}
+          {transferNotice && (
+            <p className="w-full rounded-lg border border-[#232B45] bg-[#0A0E1A] px-3 py-2 text-xs text-[#E8ECF5]" role="status" aria-live="polite">
+              {transferNotice}
+            </p>
+          )}
+          {dataChannelOpen && verifyStatus === "pending" && (
+            <div className="w-full rounded-xl border border-[#5B8DEF]/40 bg-[#5B8DEF]/10 p-4 text-left" role="region" aria-label="Verify this connection">
+              <p className="text-sm font-semibold text-[#E8ECF5]">Verify this connection</p>
+              <p className="mt-1 text-xs text-[#8B93A7]">
+                Both devices should show the same code. Compare them in person, on a call, or in another chat app. If they are different, someone may be interfering.
+              </p>
+              <p className="mt-3 select-all text-center font-mono text-2xl font-bold tracking-widest text-[#E8ECF5]" aria-label={`Verification code ${verifyCode}`}>
+                {verifyCode}
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button onClick={() => setVerifyStatus("confirmed")} className="flex-1 rounded-lg bg-[#34D399] py-2.5 text-sm font-semibold text-[#0A0E1A] transition-colors hover:bg-[#2BC08A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#34D399]">Codes match</button>
+                <button onClick={() => handleVerificationMismatch(true)} className="flex-1 rounded-lg border border-red-500/50 py-2.5 text-sm font-semibold text-red-300 transition-colors hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400">Codes differ</button>
+              </div>
+            </div>
+          )}
+          {dataChannelOpen && verifyStatus === "confirmed" && (
+            <p className="w-full rounded-lg border border-[#34D399]/30 bg-[#34D399]/10 px-3 py-2 text-xs text-[#34D399]" role="status">
+              Connection verified. You confirmed both devices show {verifyCode}.
+            </p>
+          )}
+          {dataChannelOpen && verifyStatus === "unavailable" && (
+            <p className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300" role="status">
+              This device could not create a verification code. Only continue if you are sure who you are connected to.
+            </p>
+          )}
           {dataChannelOpen && (
             <div className="flex w-full flex-col gap-4 border-t border-[#232B45] pt-5">
               {/* Text messenger is TWO-way: both the sending and receiving
@@ -1193,7 +1803,7 @@ export function WebDropTool() {
                   their "You: "/"Peer: " prefixes; they are stripped at
                   render time only. */}
               <div className="flex gap-2">
-                <input type="text" value={messageInput} onChange={(e) => setMessageInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") handleSendMessage(); }} placeholder="Type a message" className="w-full flex-1 rounded-xl border border-[#232B45] bg-[#0A0E1A] px-4 py-2.5 text-[#E8ECF5] outline-none placeholder:text-[#8B93A7]/50 focus:ring-2 focus:ring-[#5B8DEF]" />
+                <input type="text" value={messageInput} onChange={(e) => setMessageInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") handleSendMessage(); }} maxLength={MAX_CHAT_CHARS} placeholder="Type a message" className="w-full flex-1 rounded-xl border border-[#232B45] bg-[#0A0E1A] px-4 py-2.5 text-[#E8ECF5] outline-none placeholder:text-[#8B93A7]/50 focus:ring-2 focus:ring-[#5B8DEF]" />
                 <button onClick={handleSendMessage} className="rounded-xl bg-[#5B8DEF] px-4 py-2.5 font-semibold text-white transition-colors hover:bg-[#4A7DE0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Send Message</button>
               </div>
               {messages.length > 0 && (
@@ -1227,7 +1837,7 @@ export function WebDropTool() {
                   pipeline (via handleFileInputChange) — no duplication of the
                   chunking/backpressure/progress logic. */}
               {isSender && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className={`grid grid-cols-1 gap-3 sm:grid-cols-3 ${senderBusy ? "pointer-events-none opacity-50" : ""}`} aria-busy={senderBusy}>
                 {/* Files — also stays the drag-and-drop target (as before) */}
                 <label
                   onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
@@ -1249,7 +1859,7 @@ export function WebDropTool() {
                   {/* Files opens the general file browser with NO type
                       restriction — any file can be picked. The restrictive
                       Photo/Video and Camera options handle media separately. */}
-                  <input type="file" multiple className="hidden" onChange={handleFileInputChange} />
+                  <input type="file" multiple disabled={senderBusy} className="hidden" onChange={handleFileInputChange} />
                 </label>
 
                 {/* Photo & Video — opens the gallery/photo picker filtered to media.
@@ -1263,7 +1873,7 @@ export function WebDropTool() {
                     </svg>
                   </span>
                   <span className="text-sm font-medium text-[#E8ECF5]">Photo/Video</span>
-                  <input type="file" accept="image/*,video/*" multiple className="hidden" onChange={handleFileInputChange} />
+                  <input type="file" accept="image/*,video/*" multiple disabled={senderBusy} className="hidden" onChange={handleFileInputChange} />
                 </label>
 
                 {/* Camera — on supported mobile browsers (Android Chrome, iPhone
@@ -1282,9 +1892,15 @@ export function WebDropTool() {
                     </svg>
                   </span>
                   <span className="text-sm font-medium text-[#E8ECF5]">Camera</span>
-                  <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleFileInputChange} />
+                  <input type="file" accept="image/*" capture="environment" disabled={senderBusy} className="hidden" onChange={handleFileInputChange} />
                 </label>
               </div>
+              )}
+              {offerWaiting && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-[#232B45] bg-[#0A0E1A] px-3 py-2.5" role="status">
+                  <p className="text-xs text-[#8B93A7]">Waiting for the other device to accept...</p>
+                  <button onClick={cancelOutgoingOffer} className="shrink-0 rounded-md border border-[#232B45] px-3 py-1.5 text-xs font-semibold text-[#E8ECF5] transition-colors hover:bg-[#1A2040] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF]">Cancel</button>
+                </div>
               )}
               {sendingFileName && (
                 <div className="flex flex-col gap-1.5">
@@ -1371,7 +1987,90 @@ export function WebDropTool() {
               </div>
             </div>
           )}
-          <button onClick={requestCloseSession} className="w-full rounded-lg border border-[#232B45] bg-transparent py-3 font-semibold text-[#8B93A7] transition-colors hover:bg-[#1A2040] hover:text-[#E8ECF5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Close Session</button>
+          <button onClick={dataChannelOpen ? requestCloseSession : handleReset} className="w-full rounded-lg border border-[#232B45] bg-transparent py-3 font-semibold text-[#8B93A7] transition-colors hover:bg-[#1A2040] hover:text-[#E8ECF5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">{dataChannelOpen ? "Close Session" : "Cancel"}</button>
+        </div>
+      )}
+      {incomingOffer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div
+            ref={offerDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="offer-title"
+            tabIndex={-1}
+            onKeyDown={handleOfferKeyDown}
+            className="max-h-[90vh] w-full max-w-sm overflow-y-auto rounded-xl border border-[#232B45] bg-[#12172A] p-5 text-left shadow-2xl outline-none"
+          >
+            <h2 id="offer-title" className="font-[family-name:var(--font-space-grotesk)] text-lg font-bold text-[#E8ECF5]">
+              Accept this transfer?
+            </h2>
+            <p className="mt-1 text-sm text-[#8B93A7]">
+              The other device wants to send {incomingOffer.files.length} {incomingOffer.files.length === 1 ? "file" : "files"}, {formatBytes(incomingOffer.totalSize)} in total.
+            </p>
+            <ul className="mt-3 flex flex-col gap-1.5">
+              {incomingOffer.files.slice(0, 5).map((f, i) => (
+                <li key={i} className="flex items-baseline justify-between gap-3 rounded-lg bg-[#0A0E1A] px-3 py-2 text-xs">
+                  <span className="min-w-0 break-all text-[#E8ECF5]">{f.name}</span>
+                  <span className="shrink-0 text-[#8B93A7]">{formatBytes(f.size)}</span>
+                </li>
+              ))}
+            </ul>
+            {incomingOffer.files.length > 5 && (
+              <p className="mt-1.5 text-xs text-[#8B93A7]">and {incomingOffer.files.length - 5} more</p>
+            )}
+            {incomingOffer.totalSize >= 1024 * 1024 * 1024 && (
+              <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                Large transfer: this browser keeps the file in memory while receiving, so it may fail on phones or low-memory devices.
+              </p>
+            )}
+            {verifyStatus === "pending" && (
+              <p className="mt-3 rounded-lg border border-[#5B8DEF]/40 bg-[#5B8DEF]/10 px-3 py-2 text-xs text-[#E8ECF5]">
+                This connection is not verified yet. Compare the code on the main screen with the other person before accepting files you did not expect.
+              </p>
+            )}
+            {incomingOffer.hasDanger && (
+              <p className="mt-3 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                This file may be disguised. Only accept it if you completely trust the sender.
+              </p>
+            )}
+            {incomingOffer.files.some((f) => f.risk.level !== "none") && (
+              <ul className="mt-2 flex flex-col gap-1">
+                {incomingOffer.files.flatMap((f, i) =>
+                  f.risk.reasons.map((reason, j) => (
+                    <li key={`${i}-${j}`} className={`text-xs ${f.risk.level === "danger" ? "text-red-300" : "text-amber-300"}`}>
+                      {f.name}: {reason}
+                    </li>
+                  )),
+                )}
+              </ul>
+            )}
+            {incomingOffer.hasWarn && !incomingOffer.hasDanger && (
+              <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                This includes a program or script file. Only accept it if you know where it came from.
+              </p>
+            )}
+            {incomingOffer.hasDanger && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs text-[#E8ECF5]">
+                <input type="checkbox" checked={trustSender} onChange={(e) => setTrustSender(e.target.checked)} className="mt-0.5" />
+                <span>I trust this sender</span>
+              </label>
+            )}
+            <div className="mt-4 flex gap-2">
+              <button
+                onClick={acceptIncomingOffer}
+                disabled={incomingOffer.hasDanger && !trustSender}
+                className="flex-1 rounded-lg bg-[#5B8DEF] py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#4A7DE0] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF]"
+              >
+                Accept
+              </button>
+              <button
+                onClick={declineIncomingOffer}
+                className="flex-1 rounded-lg border border-[#232B45] py-2.5 text-sm font-semibold text-[#E8ECF5] transition-colors hover:bg-[#1A2040] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5B8DEF]"
+              >
+                Decline
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

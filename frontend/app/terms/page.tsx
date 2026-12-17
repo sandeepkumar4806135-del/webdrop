@@ -37,7 +37,7 @@ export default function TermsPage() {
           <h2 className="text-lg font-semibold text-[#E8ECF5]">Our Service</h2>
           <p>
             WebDrop lets you transfer files, photos, videos, and text directly
-            between two devices using a temporary 4-digit code or QR code.
+            between two devices using a temporary 6-digit code or QR code.
             Transfers happen peer-to-peer; we do not store or have access to the
             content you send.
           </p>

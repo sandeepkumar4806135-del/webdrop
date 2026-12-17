@@ -302,11 +302,11 @@ export default function LandingPage() {
                 <rect x="15" y="30" width="40" height="60" rx="8" fill="white" stroke="#C9D2E3" strokeWidth="2" />
                 <rect x="145" y="30" width="40" height="60" rx="8" fill="white" stroke="#C9D2E3" strokeWidth="2" />
                 <rect x="78" y="44" width="44" height="32" rx="8" fill="white" stroke="#3B5FE0" strokeWidth="2" />
-                <text x="100" y="65" textAnchor="middle" fontSize="12" fontWeight="700" fill="#1A1F2E" fontFamily="var(--font-space-grotesk), sans-serif">4821</text>
+                <text x="100" y="65" textAnchor="middle" fontSize="12" fontWeight="700" fill="#1A1F2E" fontFamily="var(--font-space-grotesk), sans-serif">482913</text>
               </svg>
               <p className="mt-2 text-xs font-semibold uppercase tracking-widest text-[#3B5FE0]">Step 2</p>
               <h3 className="mt-1 font-[family-name:var(--font-space-grotesk)] text-lg font-bold text-[#1A1F2E]">Pair with a Code or QR</h3>
-              <p className="mt-2 text-sm leading-relaxed text-[#5B6472]">One side shows a 4-digit code and QR — enter or scan it on the other to link them.</p>
+              <p className="mt-2 text-sm leading-relaxed text-[#5B6472]">One side shows a 6-digit code and QR — enter or scan it on the other to link them.</p>
             </div>
             {/* STEP 3 — file sliding across a solid connection */}
             <div className="flex flex-col items-center rounded-2xl border border-[#E6EAF2] bg-[#FAFBFC] p-6 text-center">

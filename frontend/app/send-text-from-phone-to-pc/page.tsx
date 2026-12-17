@@ -15,7 +15,7 @@ export default function SendTextPage() {
         <p className="mx-auto mb-8 max-w-xl text-center text-base leading-relaxed text-[#8B93A7]">
           Need to get a link, a Wi-Fi password, or a block of text from your
           phone onto your computer&apos;s clipboard in a few seconds? Open WebDrop
-          on both devices and pair them with the QR code or 4-digit code. Once
+          on both devices and pair them with the QR code or 6-digit code. Once
           connected, type or paste anything into the message box and hit send —
           it shows up instantly on the other screen, ready to copy. No accounts,
           no apps, no emailing yourself.

@@ -1,8 +1,10 @@
 // POST /api/create-room
-// Creates a new pairing room: generates a random 4-digit code, stores it in
-// Redis for 10 minutes, and returns the code so the sender can show/QR it.
+// Creates a new pairing room: generates a random 6-digit code, claims it
+// atomically in Redis, and returns { code, token } to the sender. Only the
+// token hash is stored server-side.
 import { NextResponse, type NextRequest } from "next/server";
 import { Redis } from "@upstash/redis";
+import { generateCode, generateToken, hashToken } from "../../lib/auth";
 import { checkRateLimit, clientIp, MAX_BODY_BYTES } from "../../lib/rateLimit";
 
 // How long a room stays alive, in seconds (10 minutes).
@@ -33,15 +35,23 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "payload-too-large" }, { status: 413 });
   }
 
-  // Try a few times in case we randomly pick a code that is already in use.
+  // Try up to 10 times to claim a free 6-digit code atomically.
   let code = "";
+  let creatorToken = "";
   for (let attempt = 0; attempt < 10; attempt++) {
-    // A random number between 1000 and 9999, as a string, e.g. "3841"
-    const candidate = String(Math.floor(1000 + Math.random() * 9000));
+    const candidate = generateCode();
+    creatorToken = generateToken();
+    const creatorHash = hashToken(creatorToken);
 
-    // redis.exists returns 1 if the key is already taken, 0 if it is free
-    const taken = await redis.exists(`room:${candidate}`);
-    if (!taken) {
+    // redis.set with { nx: true } returns "OK" only if the key did not exist
+    // before — this is our atomic claim. If another request already took this
+    // code, we get null and try again with a new candidate.
+    const claimed = await redis.set(
+      `room:${candidate}`,
+      JSON.stringify({ createdAt: Date.now(), creatorHash }),
+      { nx: true, ex: ROOM_TTL_SECONDS },
+    );
+    if (claimed === "OK") {
       code = candidate;
       break;
     }
@@ -52,18 +62,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "could-not-create" }, { status: 500 });
   }
 
-  // Store the room with the "ex" (expire) option so Redis deletes it after
-  // 10 minutes. We don't need to read this value again - we only check that
-  // the key exists.
-  await redis.set(`room:${code}`, JSON.stringify({ createdAt: Date.now() }), {
-    ex: ROOM_TTL_SECONDS,
-  });
-
-  // The two message queues don't need to be created here: Redis creates a
-  // list automatically the first time something is pushed onto it.
-  //   queue:{code}:toCreator -> messages waiting for the creator to poll
-  //   queue:{code}:toJoiner  -> messages waiting for the joiner to poll
-
-  // Send the new code back to the sender
-  return NextResponse.json({ code });
+  // Send the new code and the creator's one-time token back to the sender.
+  // The token is shown once and never again — the client must keep it in
+  // memory (a useRef) and send it on every /api/signal and /api/turn request.
+  return NextResponse.json({ code, token: creatorToken });
 }

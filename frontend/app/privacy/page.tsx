@@ -24,7 +24,7 @@ export default function PrivacyPage() {
             including when you visit our website at
             https://webdrop-self.vercel.app, use WebDrop (a free web-based tool
             that lets people instantly transfer files, photos, videos, and text
-            between any two devices using a 4-digit code or QR code — transfers
+            between any two devices using a 6-digit code or QR code — transfers
             happen directly between devices peer-to-peer, and files are not
             uploaded to or stored on our servers), or otherwise engage with us.
           </p>
@@ -39,7 +39,7 @@ export default function PrivacyPage() {
           <p>
             WebDrop does not require an account, login, or sign-up, so we do not
             directly collect names, emails, passwords, or similar personal
-            information from you to use the core service. The 4-digit pairing
+            information from you to use the core service. The 6-digit pairing
             code generated when you use WebDrop is temporary, expires
             automatically, and is not linked to your identity.
           </p>
@@ -62,7 +62,7 @@ export default function PrivacyPage() {
             We use limited technical infrastructure (Vercel for hosting, and
             Upstash for temporary connection pairing) to make two devices&apos;
             browsers find each other. This infrastructure briefly handles
-            connection information (like the 4-digit code) needed to establish
+            connection information (like the 6-digit code) needed to establish
             your direct device-to-device connection, and does not store your
             files or messages.
           </p>

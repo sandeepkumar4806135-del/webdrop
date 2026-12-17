@@ -27,6 +27,7 @@ const securityHeaders = [
       "font-src 'self'",
       "connect-src 'self' https://formspree.io",
       "frame-ancestors 'none'",
+      "object-src 'none'",
       "base-uri 'self'",
       "form-action 'self'",
     ].join("; "),
@@ -44,6 +45,13 @@ const securityHeaders = [
   // Privacy-conscious: send the full origin only on same-origin, and origin
   // when crossing origins over HTTPS.
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+
+  // QR scanner needs camera on this site's own pages;
+  // other devices/mic/camera/payment/usb are restricted.
+  {
+    key: "Permissions-Policy",
+    value: "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
+  },
 ];
 
 const nextConfig: NextConfig = {

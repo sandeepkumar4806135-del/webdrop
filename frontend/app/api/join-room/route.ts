@@ -1,9 +1,10 @@
 // POST /api/join-room
-// A joiner calls this with a 4-digit code. If the room exists we drop a
-// "peer-joined" message into the creator's queue (so the creator sees it on
-// their next poll) and tell the joiner that the join worked.
+// A joiner calls this with a 6-digit code. If the room exists and hasn't been
+// joined yet, we claim it atomically, drop a "peer-joined" message into the
+// creator's queue, and return { success: true, token } with a joiner token.
 import { NextResponse, type NextRequest } from "next/server";
 import { Redis } from "@upstash/redis";
+import { generateToken, hashToken } from "../../lib/auth";
 import { checkRateLimit, clientIp, readJsonBody } from "../../lib/rateLimit";
 
 // Queues live for 10 minutes after their last message, just like rooms,
@@ -15,7 +16,7 @@ export async function POST(request: NextRequest) {
   const redis = Redis.fromEnv();
 
   // Rate-limit join attempts per IP BEFORE doing any work, so an attacker
-  // can't brute-force 4-digit codes: max 10 tries per 60 seconds per IP.
+  // can't brute-force 6-digit codes: max 10 tries per 60 seconds per IP.
   const limited = await checkRateLimit(redis, clientIp(request), "join");
   if (limited) return limited;
 
@@ -31,8 +32,8 @@ export async function POST(request: NextRequest) {
   const body = parsedBody.data as { code?: unknown };
   const code = body.code as string | undefined;
 
-  // Basic check: the code must be a 4-digit string like "3841"
-  if (!code || !/^\d{4}$/.test(code)) {
+  // Basic check: the code must be a 6-digit string like "482913"
+  if (!code || !/^\d{6}$/.test(code)) {
     return NextResponse.json({ error: "bad-request" }, { status: 400 });
   }
 
@@ -43,6 +44,19 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "not-found" }, { status: 404 });
   }
 
+  // Generate a joiner token and claim the joiner slot atomically.
+  // redis.set with { nx: true } returns "OK" only if nobody claimed it yet.
+  const joinerToken = generateToken();
+  const joinerHash = hashToken(joinerToken);
+  const claimed = await redis.set(`room:${code}:joiner`, joinerHash, {
+    nx: true,
+    ex: QUEUE_TTL_SECONDS,
+  });
+  if (claimed !== "OK") {
+    // Someone already joined — this code is taken.
+    return NextResponse.json({ error: "room-taken" }, { status: 409 });
+  }
+
   // Push a "peer-joined" message into the creator's queue. The creator is
   // polling that queue every ~1.2 seconds and will pick this up.
   const queue = `queue:${code}:toCreator`;
@@ -50,9 +64,10 @@ export async function POST(request: NextRequest) {
     .pipeline()
     .rpush(queue, JSON.stringify({ type: "peer-joined" }))
     .expire(queue, QUEUE_TTL_SECONDS) // keep Redis tidy
+    // Give the connection a full 10 minutes from the moment someone joins, so
+    // a slow handshake never loses its room halfway through.
+    .expire(`room:${code}`, QUEUE_TTL_SECONDS)
     .exec();
 
-  // The joiner treats this success response as their own "peer-joined",
-  // so no message is needed in the joiner's queue for this.
-  return NextResponse.json({ success: true });
+  return NextResponse.json({ success: true, token: joinerToken });
 }

@@ -20,16 +20,14 @@ type RateLimitRule = { max: number; windowSeconds: number };
 
 // Per-action limits. Chosen so legitimate use never trips them (see below).
 export const RATE_LIMITS: Record<string, RateLimitRule> = {
-  // Joining is the security-critical path: an attacker guesses a 4-digit
+  // Joining is the security-critical path: an attacker guesses a 6-digit
   // code. 10 tries / 60s makes testing even codes excruciatingly slow.
   join: { max: 10, windowSeconds: 60 },
   // Creating a room is normal, occasional use — be generous.
   "create-room": { max: 20, windowSeconds: 60 },
-  // Signal is polled every ~1.2s during connection setup, plus a burst of
-  // SDP/ICE messages while the handshake completes — and since pairing is now
-  // keyed per (IP + room code), several sessions from one network no longer
-  // share a counter. 90 / 60s leaves comfortable headroom for that.
-  signal: { max: 90, windowSeconds: 60 },
+  // TURN credential fetches: one per session start, so 30 per minute per IP
+  // is generous for legitimate use while blocking credential scraping.
+  turn: { max: 30, windowSeconds: 60 },
 };
 
 // Turn a NextRequest into a best-guess client IP string. We prefer the first
@@ -63,25 +61,31 @@ export async function checkRateLimit(
   // Unknown action: fail open (don't block anything).
   if (!rule) return null;
 
-  // The "signal" limit is keyed by IP AND room code together, so that two
-  // different pairing sessions sharing one IP (e.g. multiple devices behind
-  // the same WiFi, or testing on a shared dev network) don't eat each other's
-  // budget. "join" / "create-room" are intentionally left as pure per-IP,
-  // since that's exactly what stops a single attacker guessing codes.
+  // The `scope` parameter is retained for API compatibility but no action in
+  // RATE_LIMITS currently uses it (the old "signal" per-(IP+code) limit was
+  // removed — token auth replaces it). All remaining limits are pure per-IP.
   const key =
     scope !== undefined
       ? `ratelimit:${action}:${ip}:${scope}`
       : `ratelimit:${action}:${ip}`;
 
-  // INCR bumps the counter by 1 and returns the new value. It creates the
-  // key on first use. We then set its expiry ONLY the first time so the
-  // window is measured from the first request, not refreshed forever.
-  const count = await redis.incr(key);
-  if (count === 1) {
-    await redis.expire(key, rule.windowSeconds);
-  }
+  // Atomic counter that can never exist without an expiry:
+  //   SET key 0 EX windowSeconds NX  (creates key with TTL only on first use)
+  //   INCR key                       (bumps and returns the new count)
+  // Pipeline = both commands in one round trip. We use the INCR result as the
+  // count so a request that dies midway can't leave a key without expiry.
+  // @upstash/redis returns exec() as a flat array of plain results
+  // (e.g. ["OK", 1] on first call, then [null, 2]), NOT [[err, value], ...].
+  const results = (await redis
+    .pipeline()
+    .set(key, 0, { ex: rule.windowSeconds, nx: true })
+    .incr(key)
+    .exec<[string | null, number]>()) as [string | null, number];
+  // results[1] is the INCR result (new count after incrementing).
+  const count = Number(results[1]);
 
-  if (count > rule.max) {
+  // Fail closed: if the count is not a finite number, treat as rate-limited.
+  if (!Number.isFinite(count) || count > rule.max) {
     return NextResponse.json(
       { error: "rate-limited", message: "Too many attempts, please wait a moment." },
       { status: 429 },
@@ -91,7 +95,7 @@ export async function checkRateLimit(
 }
 
 // A generous cap on request body size. Legitimate pairing/signaling payloads
-// are tiny (a 4-digit code string, an SDP offer/answer, or an ICE candidate),
+// are tiny (a 6-digit code string, an SDP offer/answer, or an ICE candidate),
 // so anything over ~10KB is abuse. We reject it before doing any real work so
 // an attacker can't use our endpoints as free bandwidth / memory churn.
 export const MAX_BODY_BYTES = 10 * 1024; // 10 KB

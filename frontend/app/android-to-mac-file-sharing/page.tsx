@@ -4,7 +4,7 @@ import { WebDropTool } from "../components/WebDropTool";
 export const metadata: Metadata = {
   title: "Transfer Files from Android to Mac Wirelessly | WebDrop",
   description:
-    "Send files from your Android phone to a Mac without cables, email, or cloud uploads. Open WebDrop on both devices, pair them with a QR code or 4-digit code, and transfer photos, documents, and more.",
+    "Send files from your Android phone to a Mac without cables, email, or cloud uploads. Open WebDrop on both devices, pair them with a QR code or 6-digit code, and transfer photos, documents, and more.",
 };
 
 export default function AndroidToMacPage() {
@@ -17,7 +17,7 @@ export default function AndroidToMacPage() {
           require a USB cable, an email to yourself, or a cloud upload. Open
           WebDrop in Chrome on your Android device and in Safari or Chrome on
           your Mac. Tap <strong className="text-[#E8ECF5]">Send</strong> on one,
-          scan the QR code or type the 4-digit code on the other, and drag a file
+          scan the QR code or type the 6-digit code on the other, and drag a file
           onto the drop zone. It goes device-to-device, privately, with no login
           and no file-size cap.
         </p>

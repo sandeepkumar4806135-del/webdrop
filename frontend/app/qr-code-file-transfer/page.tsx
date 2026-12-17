@@ -16,7 +16,7 @@ export default function QrCodePage() {
           WebDrop lets two devices pair for a file transfer just by scanning a QR
           code - no app to install, no account to create. Open it on both
           devices, tap <strong className="text-[#E8ECF5]">Send</strong> on one, and
-          scan the QR code with the other (or type the 4-digit code if the camera
+          scan the QR code with the other (or type the 6-digit code if the camera
           isn&apos;t handy). The connection is direct and private: your files travel
           between the two browsers, not through a server.
         </p>

@@ -5,12 +5,13 @@ import { useState } from "react";
 type FaqItem = { question: string; answer: string };
 
 /* FAQ content — accurate to how WebDrop actually works (P2P WebRTC,
-   4-digit codes, no accounts, sender-only file flow, 30s self-destruct). */
+   6-digit codes, no accounts, accept-before-receive, verification code,
+   sessions stay open until both devices agree to close them). */
 const FAQ_ITEMS: FaqItem[] = [
   {
     question: "How does WebDrop actually work?",
     answer:
-      "One device taps “Send” and gets a 4-digit code and QR code. The other device taps “Receive” and enters that code (or scans the QR). Once paired, the two devices connect directly to each other using a technology called WebRTC — your files, photos, videos, and messages travel straight from one device to the other, never through our servers.",
+      "One device taps “Send” and gets a 6-digit code and QR code. The other device taps “Receive” and enters that code (or scans the QR). Once paired, the two devices connect directly to each other using a technology called WebRTC — your files, photos, videos, and messages travel straight from one device to the other, never through our servers.",
   },
   {
     question: "Is there a limit on file size — how many MB or GB can I send?",
@@ -25,7 +26,12 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     question: "Is WebDrop secure and private?",
     answer:
-      "Yes. Your files and messages travel directly between the two devices (peer-to-peer) using WebRTC's built-in encryption — they are never uploaded to or stored on our servers. Sessions also close automatically a short time after a transfer finishes, for extra privacy.",
+      "Yes. Your files and messages travel directly between the two devices (peer-to-peer) using WebRTC's built-in encryption — they are never uploaded to or stored on our servers. The receiving device also has to accept every transfer before any file is sent, and each completed file disappears from the screen about a minute after it finishes.",
+  },
+  {
+    question: "How do I know I'm connected to the right person?",
+    answer:
+      "Once two devices connect, both screens show the same 12-digit verification code. Compare the codes in person, on a call, or in another chat app. If they match, nobody is in the middle of your connection. If they differ, press “Codes differ” and WebDrop closes the connection right away.",
   },
   {
     question: "Do I need to create an account or log in?",
@@ -45,7 +51,7 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     question: "Can I send multiple files at once?",
     answer:
-      "Currently, WebDrop sends one file at a time. You can send another file right after the first one finishes, within the same connected session.",
+      "Yes. Pick several files (or drag a whole selection in) and WebDrop sends them one after another. The other device sees one request, such as “3 files, 12 MB”, and accepts or declines it once. You can send up to 100 files per request, and send more as soon as the batch finishes.",
   },
   {
     question: "Does the Camera button let me record video?",
@@ -60,7 +66,7 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     question: "I got a “Code not found” error — what happened?",
     answer:
-      "Pairing codes are temporary and expire after a short time for security. If you waited too long to enter the code, or mistyped it, generate a fresh code on the sending device and try again.",
+      "Pairing codes are temporary and expire after a short time for security. If you waited too long, or mistyped the code, generate a fresh code on the sending device and try again. A code works for one device only, so “already in use” means someone else joined first. Entering wrong codes too many times in a minute pauses further attempts for about a minute.",
   },
   {
     question: "Is WebDrop free to use?",

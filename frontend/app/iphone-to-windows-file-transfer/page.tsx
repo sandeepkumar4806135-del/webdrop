@@ -4,7 +4,7 @@ import { WebDropTool } from "../components/WebDropTool";
 export const metadata: Metadata = {
   title: "Send Files from iPhone to Windows PC - No Cable, No App | WebDrop",
   description:
-    "Send photos and files from your iPhone to a Windows PC instantly - no cable, no app install, no login. Just open WebDrop on both devices, scan the QR code or type the 4-digit code, and drag your files across.",
+    "Send photos and files from your iPhone to a Windows PC instantly - no cable, no app install, no login. Just open WebDrop on both devices, scan the QR code or type the 6-digit code, and drag your files across.",
 };
 
 export default function IphoneToWindowsPage() {
@@ -17,7 +17,7 @@ export default function IphoneToWindowsPage() {
           plugging in a cable or installing anything? Open WebDrop in Safari on
           your iPhone and in Chrome or Edge on your PC. On one device tap{" "}
           <strong className="text-[#E8ECF5]">Send</strong>, then either scan the QR
-          code with the other device or type the 4-digit code shown on screen.
+          code with the other device or type the 6-digit code shown on screen.
           Once they&apos;re paired, just drag a file onto the drop zone - it goes
           directly between the two devices, no upload to a server, no login, no
           size limit.
