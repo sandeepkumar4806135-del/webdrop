@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --no-warnings scripts/test-safety.mjs && node --no-warnings scripts/test-protocol.mjs && node --no-warnings scripts/test-verify.mjs && node --no-warnings scripts/test-disksink.mjs"
+    "test": "node --no-warnings scripts/test-safety.mjs && node --no-warnings scripts/test-protocol.mjs && node --no-warnings scripts/test-verify.mjs && node --no-warnings scripts/test-disksink.mjs && node --no-warnings scripts/test-receive-flow.mjs"
   },
   "dependencies": {
     "@upstash/redis": "^1.38.4",

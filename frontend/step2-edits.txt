@@ -1,0 +1,331 @@
+WEBDROP - PHASE 2, STEP 2 - INSTRUCTIONS FOR CLINE
+(Plain text file. Work only inside C:\Users\ADMIN\webdrop\frontend. In PowerShell use ";" not "&&".)
+
+WHAT THIS DOES: connects the folder-saving helper (app/lib/diskSink.ts, already added) to the Accept popup in app/components/WebDropTool.tsx. It is 15 small search-and-replace edits.
+
+RULES - READ FIRST
+1. Edit ONLY app/components/WebDropTool.tsx and package.json. Do not rewrite, reformat or "improve" anything else.
+2. Make the edits with your normal file-editing (search and replace) tool.
+3. Do NOT use grep, head, ls -la, pwsh or "node -e" to check text. They fail or give wrong answers on this PowerShell setup (quotes get mangled). If you really need to check that a piece of text exists, use ONLY this form:
+   Select-String -Path app\components\WebDropTool.tsx -SimpleMatch -Pattern "the text"
+4. The text between the <<<<< and >>>>> lines is the content. The markers themselves are NOT part of the text. Keep every space and line break exactly as shown (a FIND text may start with spaces).
+5. Make the edits in order, one at a time. Only if your edit tool says a FIND text was not found exactly once, STOP and tell me the edit number. Never decide that text is "missing" from a shell check.
+
+STEP A - check the starting file. Run this one command:
+(Get-FileHash app\components\WebDropTool.tsx -Algorithm SHA256).Hash
+It must print exactly: DAA0A1C24F8D81EEDFC218D71022B3544C259A81C8E9D43AB16579A31BD37C3F
+(The starting file is 92915 bytes long. The number 96952 is the length AFTER the edits, not before.)
+If the hash is different, STOP and show me the value. If it matches, go on.
+
+STEP B - make these 15 edits.
+
+EDIT 1 of 15: Import the folder-saving helpers
+FIND this exact text (it appears exactly once):
+<<<<<
+import { computeVerificationCode } from "../lib/verify";
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+import { computeVerificationCode } from "../lib/verify";
+import {
+  createFolderReceiver,
+  pickSaveFolder,
+  supportsFolderSave,
+  type FolderReceiver,
+} from "../lib/diskSink";
+>>>>>
+
+EDIT 2 of 15: Allow a received-file entry to be marked as saved to a folder
+FIND this exact text (it appears exactly once):
+<<<<<
+    { id: string; name: string; url: string; clearAt: number }[]
+  >([]);
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    { id: string; name: string; url: string; clearAt: number; saved?: boolean }[]
+  >([]);
+>>>>>
+
+EDIT 3 of 15: Add two new state values
+FIND this exact text (it appears exactly once):
+<<<<<
+  const [trustSender, setTrustSender] = useState(false);
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+  const [trustSender, setTrustSender] = useState(false);
+  // Receiver: save accepted files straight to a chosen folder (Chrome/Edge on
+  // a computer) instead of keeping them in memory.
+  const [saveToFolder, setSaveToFolder] = useState(false);
+  const [folderPickMessage, setFolderPickMessage] = useState("");
+>>>>>
+
+EDIT 4 of 15: Add one new ref
+FIND this exact text (it appears exactly once):
+<<<<<
+  const offerDialogRef = useRef<HTMLDivElement | null>(null);
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+  const offerDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderReceiverRef = useRef<FolderReceiver | null>(null);
+>>>>>
+
+EDIT 5 of 15: resetTransferState: stop any folder saving
+FIND this exact text (it appears exactly once):
+<<<<<
+    sendAbortRef.current = true; // stops any send loop that is still running
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    folderReceiverRef.current?.abort();
+    folderReceiverRef.current = null;
+    setFolderPickMessage("");
+    sendAbortRef.current = true; // stops any send loop that is still running
+>>>>>
+
+EDIT 6 of 15: dropIncoming: stop any folder saving
+FIND this exact text (it appears exactly once):
+<<<<<
+  const dropIncoming = () => {
+    receiveGuardRef.current.reset();
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+  const dropIncoming = () => {
+    receiveGuardRef.current.reset();
+    folderReceiverRef.current?.abort();
+    folderReceiverRef.current = null;
+>>>>>
+
+EDIT 7 of 15: abortIncoming: new reason + optional id (replace the whole function)
+FIND this exact text (it appears exactly once):
+<<<<<
+  const abortIncoming = (reason: string) => {
+    const id = receiveGuardRef.current.offerId() ?? "unknown";
+    sendJson({ type: "abort", id, reason });
+    dropIncoming();
+    setTransferNotice(
+      reason === "incomplete"
+        ? "Transfer failed: incomplete file."
+        : "Transfer stopped: the other device sent unexpected data.",
+    );
+  };
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+  const abortIncoming = (reason: string, idOverride?: string) => {
+    const id = idOverride ?? receiveGuardRef.current.offerId() ?? "unknown";
+    sendJson({ type: "abort", id, reason });
+    dropIncoming();
+    setTransferNotice(
+      reason === "incomplete"
+        ? "Transfer failed: incomplete file."
+        : reason === "save-failed"
+          ? "Could not save the file to your folder. The disk may be full or the folder is no longer available."
+          : "Transfer stopped: the other device sent unexpected data.",
+    );
+  };
+>>>>>
+
+EDIT 8 of 15: onIncomingOffer: decide the default for the folder checkbox
+FIND this exact text (it appears exactly once):
+<<<<<
+    setTrustSender(false);
+    setTransferNotice("");
+    setIncomingOffer({
+      id,
+      files: view,
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    setTrustSender(false);
+    setTransferNotice("");
+    setFolderPickMessage("");
+    // Offer "save to a folder" where the browser allows it, ticked by default
+    // for big transfers (200 MB or more).
+    setSaveToFolder(
+      supportsFolderSave() &&
+        files.reduce((sum, f) => sum + f.size, 0) >= 200 * 1024 * 1024,
+    );
+    setIncomingOffer({
+      id,
+      files: view,
+>>>>>
+
+EDIT 9 of 15: onFileMetaMessage: tell the folder receiver a new file starts
+FIND this exact text (it appears exactly once):
+<<<<<
+    setLargeFileWarning(m.size > 2 * 1024 * 1024 * 1024);
+    incomingChunksRef.current = [];
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    folderReceiverRef.current?.startFile(sanitizeFileName(m.name));
+    setLargeFileWarning(m.size > 2 * 1024 * 1024 * 1024);
+    incomingChunksRef.current = [];
+>>>>>
+
+EDIT 10 of 15: handleBinaryChunk: write chunks to the folder instead of memory when saving to a folder
+FIND this exact text (it appears exactly once):
+<<<<<
+    incomingChunksRef.current.push(chunk);
+    incomingBytesRef.current += chunk.byteLength;
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    if (folderReceiverRef.current) {
+      // Saving straight to a folder: nothing is kept in memory.
+      folderReceiverRef.current.write(chunk);
+    } else {
+      incomingChunksRef.current.push(chunk);
+    }
+    incomingBytesRef.current += chunk.byteLength;
+>>>>>
+
+EDIT 11 of 15: onFileEndMessage: finish the file on disk (insert BEFORE the existing comment line)
+FIND this exact text (it appears exactly once):
+<<<<<
+    // A neutral type, so the other device can't make the browser treat the
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+    const folderReceiver = folderReceiverRef.current;
+    if (folderReceiver) {
+      // Saved straight to the folder: finish the file on disk, then list it.
+      incomingMetaRef.current = null;
+      incomingBytesRef.current = 0;
+      receivedChunksRef.current = 0;
+      if (r.finished) folderReceiverRef.current = null;
+      void folderReceiver.endFile().then((savedName) => {
+        if (savedName === null) return; // the failure was already reported
+        const recvId = makeTransferId();
+        const clearAt = Date.now() + ITEM_CLEAR_SECONDS * 1000;
+        setReceivedFiles((prev) => [
+          ...prev,
+          { id: recvId, name: savedName, url: "", clearAt, saved: true },
+        ]);
+        scheduleClear(recvId, ITEM_CLEAR_SECONDS * 1000, () => {
+          setReceivedFiles((prev) => prev.filter((f) => f.id !== recvId));
+        });
+      });
+      setReceiveProgress(100);
+      setReceiveSpeedText("");
+      setLargeFileWarning(false);
+      return;
+    }
+    // A neutral type, so the other device can't make the browser treat the
+>>>>>
+
+EDIT 12 of 15: acceptIncomingOffer: ask for the folder first (replace the whole function)
+FIND this exact text (it appears exactly once):
+<<<<<
+  const acceptIncomingOffer = () => {
+    const raw = incomingOfferRawRef.current;
+    if (!raw) return;
+    if (incomingOffer?.hasDanger && !trustSender) return;
+    receiveGuardRef.current.accept(raw.id, raw.files);
+    incomingOfferRawRef.current = null;
+    setIncomingOffer(null);
+    setTrustSender(false);
+    setTransferNotice("");
+    sendJson({ type: "offer-accept", id: raw.id });
+  };
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+  const acceptIncomingOffer = async () => {
+    const raw = incomingOfferRawRef.current;
+    if (!raw) return;
+    if (incomingOffer?.hasDanger && !trustSender) return;
+    let receiver: FolderReceiver | null = null;
+    if (saveToFolder && supportsFolderSave()) {
+      // The folder window must open straight from this click, so this is the
+      // first thing we wait for.
+      const folder = await pickSaveFolder();
+      if (!folder) {
+        setFolderPickMessage(
+          "No folder was chosen. Choose a folder, or untick the folder option to receive in the browser.",
+        );
+        return; // the popup stays open
+      }
+      // The sender may have cancelled while the folder window was open.
+      if (incomingOfferRawRef.current?.id !== raw.id) return;
+      receiver = createFolderReceiver(folder, () =>
+        abortIncoming("save-failed", raw.id),
+      );
+    }
+    folderReceiverRef.current = receiver;
+    receiveGuardRef.current.accept(raw.id, raw.files);
+    incomingOfferRawRef.current = null;
+    setIncomingOffer(null);
+    setTrustSender(false);
+    setFolderPickMessage("");
+    setTransferNotice("");
+    sendJson({ type: "offer-accept", id: raw.id });
+  };
+>>>>>
+
+EDIT 13 of 15: Accept popup: add the folder checkbox and hide the memory warning when saving to a folder
+FIND this exact text (it appears exactly once):
+<<<<<
+            {incomingOffer.totalSize >= 1024 * 1024 * 1024 && (
+              <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                Large transfer: this browser keeps the file in memory while receiving, so it may fail on phones or low-memory devices.
+              </p>
+            )}
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+            {supportsFolderSave() && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs text-[#E8ECF5]">
+                <input type="checkbox" checked={saveToFolder} onChange={(e) => setSaveToFolder(e.target.checked)} className="mt-0.5" />
+                <span>Save straight to a folder on this computer (recommended for large files)</span>
+              </label>
+            )}
+            {folderPickMessage && (
+              <p className="mt-2 text-xs text-amber-300" role="alert">{folderPickMessage}</p>
+            )}
+            {incomingOffer.totalSize >= 1024 * 1024 * 1024 && !(supportsFolderSave() && saveToFolder) && (
+              <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                Large transfer: this browser keeps the file in memory while receiving, so it may fail on phones or low-memory devices.
+              </p>
+            )}
+>>>>>
+
+EDIT 14 of 15: Received list: show a plain 'Saved' line for files saved to a folder (part 1 of 2: the START of the download link)
+FIND this exact text (it appears exactly once):
+<<<<<
+<a href={file.url} download={file.name} className=
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+{file.saved ? (
+                        <p className="block w-full break-all rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 px-4 py-3 text-center text-sm font-semibold text-[#34D399]">Saved to your folder: {file.name}</p>
+                      ) : (
+                      <a href={file.url} download={file.name} className=
+>>>>>
+
+EDIT 15 of 15: Received list (part 2 of 2: the END of the download link)
+FIND this exact text (it appears exactly once):
+<<<<<
+>Download {file.name}</a>
+>>>>>
+REPLACE it with this exact text:
+<<<<<
+>Download {file.name}</a>
+                      )}
+>>>>>
+
+STEP C - in package.json, find the "test" script and add   && node --no-warnings scripts/test-receive-flow.mjs   at the very end of its value. Change nothing else in package.json.
+
+STEP D - run these commands one at a time. Paste the FULL raw output of each. Do not summarize, and do not say "complete" without showing the outputs:
+(Get-FileHash app\components\WebDropTool.tsx -Algorithm SHA256).Hash
+(Get-Item app\components\WebDropTool.tsx).Length
+npm test
+npx tsc --noEmit
+npm run lint
+
+EXPECTED: the hash is exactly 8EB636B102ED8FD40D7F049CA89CF923674BC1BB65CD2BFC835C574EF516D99E and the length is exactly 96952. npm test prints six "All ... checks passed" lines; the last is "All 4 receive-flow checks passed." tsc prints nothing. lint shows 0 errors (one <img> warning is normal).
+If the hash or length is different, do NOT try to fix it by editing more. Just report the numbers.

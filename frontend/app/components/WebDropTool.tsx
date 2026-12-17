@@ -27,6 +27,12 @@ import {
   type OfferFile,
 } from "../lib/protocol";
 import { computeVerificationCode } from "../lib/verify";
+import {
+  createFolderReceiver,
+  pickSaveFolder,
+  supportsFolderSave,
+  type FolderReceiver,
+} from "../lib/diskSink";
 
 type Screen = "start" | "sending" | "receiving" | "connected";
 
@@ -123,7 +129,7 @@ export function WebDropTool() {
   // Receiver: every completed file appends its own entry here (bulk sends
   // deliver files one after another), instead of overwriting the last one.
   const [receivedFiles, setReceivedFiles] = useState<
-    { id: string; name: string; url: string; clearAt: number }[]
+    { id: string; name: string; url: string; clearAt: number; saved?: boolean }[]
   >([]);
   // Sender bulk queue UI: current position ("2 of 5") and a short summary
   // line shown after the whole queue finishes ("5 files sent").
@@ -155,6 +161,10 @@ export function WebDropTool() {
     null,
   );
   const [trustSender, setTrustSender] = useState(false);
+  // Receiver: save accepted files straight to a chosen folder (Chrome/Edge on
+  // a computer) instead of keeping them in memory.
+  const [saveToFolder, setSaveToFolder] = useState(false);
+  const [folderPickMessage, setFolderPickMessage] = useState("");
   // True when the other device didn't send a "hello" (probably an old version).
   const [versionWarning, setVersionWarning] = useState(false);
   // Connection verification: "pending" = a code is shown and waiting for the
@@ -234,6 +244,7 @@ export function WebDropTool() {
   const receiveGuardRef = useRef(createReceiveGuard());
   const helloTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const offerDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderReceiverRef = useRef<FolderReceiver | null>(null);
   // Scanner (QR-code receiver) state
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -347,6 +358,9 @@ export function WebDropTool() {
     clearOfferTimer();
     pendingOfferRef.current = null;
     activeOfferIdRef.current = "";
+    folderReceiverRef.current?.abort();
+    folderReceiverRef.current = null;
+    setFolderPickMessage("");
     sendAbortRef.current = true; // stops any send loop that is still running
     incomingOfferRawRef.current = null;
     receiveGuardRef.current.reset();
@@ -558,6 +572,8 @@ export function WebDropTool() {
   // Throws away a half-received file and forgets the accepted offer.
   const dropIncoming = () => {
     receiveGuardRef.current.reset();
+    folderReceiverRef.current?.abort();
+    folderReceiverRef.current = null;
     incomingMetaRef.current = null;
     incomingChunksRef.current = [];
     incomingBytesRef.current = 0;
@@ -568,14 +584,16 @@ export function WebDropTool() {
   };
 
   // Tells the sender to stop, discards what we have, and tells the user why.
-  const abortIncoming = (reason: string) => {
-    const id = receiveGuardRef.current.offerId() ?? "unknown";
+  const abortIncoming = (reason: string, idOverride?: string) => {
+    const id = idOverride ?? receiveGuardRef.current.offerId() ?? "unknown";
     sendJson({ type: "abort", id, reason });
     dropIncoming();
     setTransferNotice(
       reason === "incomplete"
         ? "Transfer failed: incomplete file."
-        : "Transfer stopped: the other device sent unexpected data.",
+        : reason === "save-failed"
+          ? "Could not save the file to your folder. The disk may be full or the folder is no longer available."
+          : "Transfer stopped: the other device sent unexpected data.",
     );
   };
 
@@ -593,6 +611,13 @@ export function WebDropTool() {
     });
     setTrustSender(false);
     setTransferNotice("");
+    setFolderPickMessage("");
+    // Offer "save to a folder" where the browser allows it, ticked by default
+    // for big transfers (200 MB or more).
+    setSaveToFolder(
+      supportsFolderSave() &&
+        files.reduce((sum, f) => sum + f.size, 0) >= 200 * 1024 * 1024,
+    );
     setIncomingOffer({
       id,
       files: view,
@@ -664,6 +689,7 @@ export function WebDropTool() {
       size: m.size,
       mime: m.mime,
     };
+    folderReceiverRef.current?.startFile(sanitizeFileName(m.name));
     setLargeFileWarning(m.size > 2 * 1024 * 1024 * 1024);
     incomingChunksRef.current = [];
     incomingBytesRef.current = 0;
@@ -679,6 +705,30 @@ export function WebDropTool() {
     const meta = incomingMetaRef.current;
     if (!r.ok || !meta) {
       abortIncoming(r.ok ? "unexpected-end" : r.reason);
+      return;
+    }
+    const folderReceiver = folderReceiverRef.current;
+    if (folderReceiver) {
+      // Saved straight to the folder: finish the file on disk, then list it.
+      incomingMetaRef.current = null;
+      incomingBytesRef.current = 0;
+      receivedChunksRef.current = 0;
+      if (r.finished) folderReceiverRef.current = null;
+      void folderReceiver.endFile().then((savedName) => {
+        if (savedName === null) return; // the failure was already reported
+        const recvId = makeTransferId();
+        const clearAt = Date.now() + ITEM_CLEAR_SECONDS * 1000;
+        setReceivedFiles((prev) => [
+          ...prev,
+          { id: recvId, name: savedName, url: "", clearAt, saved: true },
+        ]);
+        scheduleClear(recvId, ITEM_CLEAR_SECONDS * 1000, () => {
+          setReceivedFiles((prev) => prev.filter((f) => f.id !== recvId));
+        });
+      });
+      setReceiveProgress(100);
+      setReceiveSpeedText("");
+      setLargeFileWarning(false);
       return;
     }
     // A neutral type, so the other device can't make the browser treat the
@@ -721,7 +771,12 @@ export function WebDropTool() {
       abortIncoming(r.ok ? "unexpected-data" : r.reason);
       return;
     }
-    incomingChunksRef.current.push(chunk);
+    if (folderReceiverRef.current) {
+      // Saving straight to a folder: nothing is kept in memory.
+      folderReceiverRef.current.write(chunk);
+    } else {
+      incomingChunksRef.current.push(chunk);
+    }
     incomingBytesRef.current += chunk.byteLength;
     receivedChunksRef.current++;
     const now = Date.now();
@@ -1546,14 +1601,33 @@ export function WebDropTool() {
   };
 
   // Receiver: the Accept / Decline buttons of the popup.
-  const acceptIncomingOffer = () => {
+  const acceptIncomingOffer = async () => {
     const raw = incomingOfferRawRef.current;
     if (!raw) return;
     if (incomingOffer?.hasDanger && !trustSender) return;
+    let receiver: FolderReceiver | null = null;
+    if (saveToFolder && supportsFolderSave()) {
+      // The folder window must open straight from this click, so this is the
+      // first thing we wait for.
+      const folder = await pickSaveFolder();
+      if (!folder) {
+        setFolderPickMessage(
+          "No folder was chosen. Choose a folder, or untick the folder option to receive in the browser.",
+        );
+        return; // the popup stays open
+      }
+      // The sender may have cancelled while the folder window was open.
+      if (incomingOfferRawRef.current?.id !== raw.id) return;
+      receiver = createFolderReceiver(folder, () =>
+        abortIncoming("save-failed", raw.id),
+      );
+    }
+    folderReceiverRef.current = receiver;
     receiveGuardRef.current.accept(raw.id, raw.files);
     incomingOfferRawRef.current = null;
     setIncomingOffer(null);
     setTrustSender(false);
+    setFolderPickMessage("");
     setTransferNotice("");
     sendJson({ type: "offer-accept", id: raw.id });
   };
@@ -1952,7 +2026,11 @@ export function WebDropTool() {
                 <ul className="flex w-full flex-col gap-2">
                   {receivedFiles.map((file) => (
                     <li key={file.id} className="flex flex-col gap-1">
+                      {file.saved ? (
+                        <p className="block w-full break-all rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 px-4 py-3 text-center text-sm font-semibold text-[#34D399]">Saved to your folder: {file.name}</p>
+                      ) : (
                       <a href={file.url} download={file.name} className="block w-full break-all rounded-xl bg-[#34D399] px-4 py-3 text-center text-sm font-semibold text-[#0A0E1A] shadow-[0_0_20px_rgba(52,211,153,0.15)] transition-colors hover:bg-[#2BC08A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#34D399] focus-visible:ring-offset-2 focus-visible:ring-offset-[#12172A]">Download {file.name}</a>
+                      )}
                       <p className="text-center text-[11px] text-[#8B93A7]">Removed in {Math.max(0, Math.ceil((file.clearAt - nowMs) / 1000))}s</p>
                     </li>
                   ))}
@@ -2018,7 +2096,16 @@ export function WebDropTool() {
             {incomingOffer.files.length > 5 && (
               <p className="mt-1.5 text-xs text-[#8B93A7]">and {incomingOffer.files.length - 5} more</p>
             )}
-            {incomingOffer.totalSize >= 1024 * 1024 * 1024 && (
+            {supportsFolderSave() && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs text-[#E8ECF5]">
+                <input type="checkbox" checked={saveToFolder} onChange={(e) => setSaveToFolder(e.target.checked)} className="mt-0.5" />
+                <span>Save straight to a folder on this computer (recommended for large files)</span>
+              </label>
+            )}
+            {folderPickMessage && (
+              <p className="mt-2 text-xs text-amber-300" role="alert">{folderPickMessage}</p>
+            )}
+            {incomingOffer.totalSize >= 1024 * 1024 * 1024 && !(supportsFolderSave() && saveToFolder) && (
               <p className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
                 Large transfer: this browser keeps the file in memory while receiving, so it may fail on phones or low-memory devices.
               </p>
